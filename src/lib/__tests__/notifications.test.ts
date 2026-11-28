@@ -168,3 +168,63 @@ describe('Notifications', () => {
     });
   });
 });
+
+describe('confirmDialog', () => {
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const dialogs = () => document.querySelectorAll('.confirm-dialog');
+  const button = (label: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>('.confirm-dialog button')].find(
+      b => b.textContent === label
+    )!;
+
+  afterEach(() => {
+    document.querySelectorAll('.modal-backdrop').forEach(el => el.remove());
+  });
+
+  it('resolves true on the OK button and removes the modal', async () => {
+    const { confirmDialog } = await import('../notifications');
+    const answer = confirmDialog('Build?\n\nSecond paragraph', { title: 'T', okLabel: 'Yes' });
+    await tick();
+    expect(dialogs()).toHaveLength(1);
+    expect(document.querySelectorAll('.confirm-dialog p')).toHaveLength(2);
+    button('Yes').click();
+    await expect(answer).resolves.toBe(true);
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it('resolves false on Escape, a click outside, and Cancel', async () => {
+    const { confirmDialog } = await import('../notifications');
+    const byEscape = confirmDialog('m', { title: 'T' });
+    await tick();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await expect(byEscape).resolves.toBe(false);
+
+    const byBackdrop = confirmDialog('m', { title: 'T' });
+    await tick();
+    (document.querySelector('.modal-backdrop') as HTMLElement).click();
+    await expect(byBackdrop).resolves.toBe(false);
+
+    const byCancel = confirmDialog('m', { title: 'T', cancelLabel: 'Not Now' });
+    await tick();
+    button('Not Now').click();
+    await expect(byCancel).resolves.toBe(false);
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it('shows queued prompts one at a time, in order', async () => {
+    const { confirmDialog } = await import('../notifications');
+    const first = confirmDialog('first', { title: 'A' });
+    const second = confirmDialog('second', { title: 'B' });
+    await tick();
+    expect(dialogs()).toHaveLength(1);
+    expect(document.querySelector('.confirm-dialog h3')!.textContent).toBe('A');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await expect(first).resolves.toBe(true);
+    await tick();
+    expect(dialogs()).toHaveLength(1);
+    expect(document.querySelector('.confirm-dialog h3')!.textContent).toBe('B');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await expect(second).resolves.toBe(false);
+  });
+});

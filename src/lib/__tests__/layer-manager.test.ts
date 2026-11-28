@@ -19,7 +19,6 @@ vi.mock('@tauri-apps/api/event', () => ({
   }),
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({
-  ask: vi.fn(),
   open: vi.fn(),
 }));
 
@@ -43,6 +42,7 @@ vi.mock('../notifications.js', () => ({
   showError: vi.fn(),
   showLoading: vi.fn(),
   hideLoading: vi.fn(),
+  confirmDialog: vi.fn(),
 }));
 
 // Mock logger
@@ -94,9 +94,8 @@ function createMockMapManager() {
 // Import after mocks are set up
 import { LayerManager } from '../layer-manager/index.js';
 import { invoke } from '@tauri-apps/api/core';
-import { ask } from '@tauri-apps/plugin-dialog';
 import { offerOverviews, applyDefaultRpcElevation } from '../layer-manager/raster-handler.js';
-import { showToast, showError } from '../notifications.js';
+import { showToast, showError, confirmDialog } from '../notifications.js';
 
 describe('LayerManager', () => {
   let mockMapManager;
@@ -692,7 +691,7 @@ describe('LayerManager', () => {
     });
 
     it('should build when the prompt is accepted', async () => {
-      ask.mockResolvedValue(true);
+      confirmDialog.mockResolvedValue(true);
       invoke.mockResolvedValue(undefined);
       await offerOverviews(layerManager, 'big');
       expect(invoke).toHaveBeenCalledWith('build_overviews', { id: 'big' });
@@ -705,17 +704,37 @@ describe('LayerManager', () => {
         path: '/data/declined.tif',
         suggest_overviews: true,
       });
-      ask.mockResolvedValue(false);
+      confirmDialog.mockResolvedValue(false);
       await offerOverviews(layerManager, 'declined');
       await offerOverviews(layerManager, 'declined');
-      expect(ask).toHaveBeenCalledTimes(1);
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+      expect(invoke).not.toHaveBeenCalledWith('build_overviews', expect.anything());
+    });
+
+    it('should show one prompt per file while it is pending', async () => {
+      let answer: (value: boolean) => void = () => {};
+      confirmDialog.mockReturnValue(new Promise<boolean>(resolve => (answer = resolve)));
+      const first = offerOverviews(layerManager, 'big');
+      await offerOverviews(layerManager, 'big');
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+      answer(true);
+      await first;
+      expect(invoke).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not build if the layer was removed while the prompt was up', async () => {
+      confirmDialog.mockImplementation(async () => {
+        layerManager.layers.delete('big');
+        return true;
+      });
+      await offerOverviews(layerManager, 'big');
       expect(invoke).not.toHaveBeenCalledWith('build_overviews', expect.anything());
     });
 
     it('should not ask when overviews are not suggested', async () => {
       layerManager.layers.get('big').suggest_overviews = false;
       await offerOverviews(layerManager, 'big');
-      expect(ask).not.toHaveBeenCalled();
+      expect(confirmDialog).not.toHaveBeenCalled();
     });
   });
 
