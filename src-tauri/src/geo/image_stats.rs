@@ -5,7 +5,7 @@
 use crate::geo::dataset_cache::Raster;
 use serde::{Deserialize, Serialize};
 
-/// Samples read per GDAL call (rows × width)
+/// Samples read per window read (rows × width)
 const READ_BLOCK_SAMPLES: usize = 4 * 1024 * 1024;
 /// Samples kept to compute column and global medians
 const MEDIAN_SAMPLE_BUDGET: usize = 16 * 1024 * 1024;

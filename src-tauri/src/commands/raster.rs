@@ -435,7 +435,7 @@ pub async fn build_overviews(
     tokio::task::spawn_blocking(move || {
         let mut last = -1.0;
         overview::build_external_overviews(&path, |progress| {
-            // GDAL reports per block; ~100 events is plenty for a progress bar.
+            // terrio reports per block; ~100 events is plenty for a progress bar.
             if progress - last >= 0.01 || progress >= 1.0 {
                 last = progress;
                 let _ = app.emit(

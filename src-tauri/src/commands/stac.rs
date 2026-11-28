@@ -9,7 +9,7 @@
 //! - **Connect**: Connect to a STAC API and retrieve catalog metadata
 //! - **List Collections**: Enumerate available data collections in a catalog
 //! - **Search Items**: Query items with spatial, temporal, and property filters
-//! - **Open Assets**: Load COG raster assets via GDAL's `/vsicurl/` virtual filesystem
+//! - **Open Assets**: Load COG raster assets over HTTP range requests (terrio)
 //!
 //! # Example STAC APIs
 //!
@@ -18,9 +18,9 @@
 //!
 //! # Architecture
 //!
-//! The module uses `reqwest` for HTTP requests to STAC APIs and GDAL for opening
-//! remote COG files. COGs are accessed via the `/vsicurl/` virtual filesystem,
-//! which enables efficient tile-based streaming without downloading entire files.
+//! The module uses `reqwest` for HTTP requests to STAC APIs and terrio for opening
+//! remote COG files. terrio reads COGs with HTTP range requests, fetching only the
+//! blocks it needs instead of downloading entire files.
 
 use crate::geo::dataset_cache::{DatasetCache, Raster};
 use crate::geo::georef::{self, GeorefMethod};
@@ -1047,11 +1047,11 @@ fn resolve_url(base: &str, href: &str) -> String {
     }
 }
 
-/// Open a STAC asset (COG) via GDAL's `/vsicurl/` virtual filesystem.
+/// Open a STAC asset (COG) from its URL.
 ///
 /// This command enables loading Cloud Optimized GeoTIFFs (COGs) directly from
-/// remote URLs without downloading the entire file. GDAL's virtual filesystem
-/// fetches only the required tiles as needed.
+/// remote URLs without downloading the entire file. terrio fetches only the
+/// blocks it needs, with HTTP range requests.
 ///
 /// # Arguments
 ///
@@ -1063,12 +1063,8 @@ fn resolve_url(base: &str, href: &str) -> String {
 /// Returns `RasterMetadata` with bounds, dimensions, band count, and statistics,
 /// suitable for display in the layer manager.
 ///
-/// # GDAL Configuration
-///
-/// This command configures GDAL for optimal COG access:
-/// - `GDAL_HTTP_MULTIPLEX`: Enable HTTP/2 multiplexing
-/// - `GDAL_DISABLE_READDIR_ON_OPEN`: Skip directory listing (faster for COGs)
-/// - `GDAL_CACHEMAX`: Increased cache for better tile reuse
+/// HTTP timeouts, chunk size and block cache are set once at startup
+/// (`init_terrio` in `main.rs`).
 #[tauri::command]
 pub async fn open_stac_asset(
     asset_href: String,

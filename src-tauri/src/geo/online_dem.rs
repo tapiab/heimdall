@@ -2,7 +2,7 @@
 //!
 //! The DEM is published as 1°×1° Cloud-Optimized GeoTIFFs on AWS Open Data
 //! (public, no credentials). We mosaic only the tiles a scene's footprint
-//! touches into a VRT of `/vsicurl/` sources, so GDAL fetches just the DEM
+//! touches into a VRT of `/vsicurl/` sources, so terrio fetches just the DEM
 //! blocks the RPC transformer actually samples.
 //!
 //! Copernicus heights are relative to the EGM2008 geoid while RPC models expect
