@@ -24,6 +24,9 @@ tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
 rayon = "1.10"
 dirs = "6"
+# Pure-Rust raster/vector I/O replacing GDAL. Pinned to the upstream commit that
+# completes the features Heimdall needs (see opengeos/terrio#1198-#1398).
+terrio = { git = "https://github.com/opengeos/terrio", rev = "a2d0f4e153944f0cb2bfba4c408b9f3a279f1ec2", default-features = false, features = ["geotiff", "remote", "ring-fallback", "jp2", "netcdf-hdf5", "lzma", "lerc", "jxl", "flatgeobuf", "sqlite"] }
 
 # GDAL: pin to PR #714 (fix: support GDAL 3.13) until merged into georust/gdal.
 # Use bindgen on non-Windows; pre-built bindings on Windows.
