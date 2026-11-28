@@ -86,16 +86,6 @@ function simplifyErrorMessage(message: string): string {
   ) {
     return 'Unsupported file format';
   }
-  // GDAL errors - but keep detailed remote file/COG errors
-  if (
-    (message.includes('GDAL') || message.includes('gdal')) &&
-    !message.includes('remote') &&
-    !message.includes('COG') &&
-    !message.includes('vsicurl') &&
-    !message.includes('Failed to open')
-  ) {
-    return 'Unable to read geospatial file';
-  }
   // Network errors
   if (message.includes('fetch') || message.includes('network') || message.includes('timeout')) {
     return 'Network error - check your connection';
