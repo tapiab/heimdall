@@ -1038,4 +1038,42 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    /// Smoke test on a real file: `HEIMDALL_SMOKE_FILE=/path/x.tif cargo test --release
+    /// smoke_real_file -- --ignored --nocapture`. Renders tiles around the centre at
+    /// several zooms and prints timings and coverage.
+    #[test]
+    #[ignore]
+    fn smoke_real_file() {
+        let path = std::env::var("HEIMDALL_SMOKE_FILE").expect("HEIMDALL_SMOKE_FILE");
+        let start = std::time::Instant::now();
+        let mut r = Raster::open(&path).unwrap();
+        println!(
+            "open: {:?} {}x{}x{}",
+            start.elapsed(),
+            r.width(),
+            r.height(),
+            r.band_count()
+        );
+        let b = get_dataset_geo_bounds(&r).unwrap();
+        println!("bounds: {:?} method={:?}", b, georef::georef_method(&r));
+        let (lon, lat) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+        for z in [8u8, 11, 13, 15, 17] {
+            let req = tile_at(lon, lat, z);
+            let t = std::time::Instant::now();
+            let tile = extract_raw_tile(&mut r, &req, &[1, 2, 3]).unwrap();
+            let first = t.elapsed();
+            let t = std::time::Instant::now();
+            let _ = extract_raw_tile(&mut r, &tile_at(lon + 0.0001, lat, z), &[1, 2, 3]).unwrap();
+            let again = t.elapsed();
+            let nan = tile
+                .as_ref()
+                .map_or(0, |s| s.iter().filter(|v| v.is_nan()).count());
+            let len = tile.as_ref().map_or(0, Vec::len);
+            println!(
+                "z{}: first {:?}, cached {:?}, NaN {}/{}",
+                z, first, again, nan, len
+            );
+        }
+    }
 }
