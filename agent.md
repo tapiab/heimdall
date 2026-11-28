@@ -2,7 +2,7 @@
 
 ## Overview
 
-Heimdall is a desktop geospatial image viewer built with Tauri. It combines a Rust backend for high-performance GDAL operations with a TypeScript/JavaScript frontend using MapLibre GL JS for WebGL rendering.
+Heimdall is a desktop geospatial image viewer built with Tauri. It combines a Rust backend for raster/vector I/O and warping on terrio (pure Rust, no GDAL) with a TypeScript/JavaScript frontend using MapLibre GL JS for WebGL rendering.
 
 ## Tech Stack
 
@@ -12,7 +12,7 @@ Heimdall is a desktop geospatial image viewer built with Tauri. It combines a Ru
 | Backend           | Rust                           |
 | Frontend          | TypeScript/JavaScript          |
 | Map Rendering     | MapLibre GL JS                 |
-| Raster Processing | GDAL (via gdal-rs)             |
+| Raster Processing | terrio (pure Rust)             |
 | Testing           | Vitest (JS), cargo test (Rust) |
 | Build             | Vite, Cargo                    |
 
@@ -42,7 +42,7 @@ heimdall/
 │   │   │   ├── vector.rs     # Vector/GeoJSON operations
 │   │   │   ├── georef.rs     # Georeferencing
 │   │   │   └── stac.rs       # STAC API/catalog
-│   │   └── gdal/             # GDAL utilities
+│   │   └── geo/              # terrio raster pool, warp, RPC, overviews
 │   │       ├── dataset_cache.rs
 │   │       └── tile_extractor.rs
 ├── index.html
@@ -71,7 +71,7 @@ npm run type-check       # TypeScript type checking
 
 ### Raster Viewing
 
-- Opens GeoTIFF, COG, and other GDAL-supported formats
+- Opens GeoTIFF, COG, and the other formats terrio reads
 - Supports georeferenced and non-georeferenced images
 - Grayscale with min/max/gamma stretch
 - RGB composite from single or multiple layers
@@ -132,7 +132,7 @@ Non-geo images use synthetic coordinates (0.01°/pixel, centered at 0,0) so they
 
 ### Dataset Caching
 
-Rust backend maintains an LRU cache of dataset paths. Datasets are opened fresh per request for thread safety with GDAL.
+Rust backend keeps an LRU of layers, each a pool of terrio `LazyRaster` handles opened on demand (one tile at a time per handle).
 
 ### Split View
 
@@ -150,7 +150,7 @@ Supports side-by-side comparison with synchronized or independent pan/zoom. Each
 
 - Tests use `#[cfg(test)]` module at bottom of files
 - Test transformation math, coordinate conversions
-- No GDAL file I/O in unit tests (use integration tests)
+- Raster fixtures are built with terrio, in memory or as temp GeoTIFFs
 
 ## Common Tasks
 
@@ -178,10 +178,8 @@ Supports side-by-side comparison with synchronized or independent pan/zoom. Each
 
 ### Key Rust Crates
 
-- `gdal` - Geospatial data abstraction
-- `image` - PNG encoding
+- `terrio` - Raster/vector I/O, warping, CRS (pure Rust)
 - `tauri` - Desktop framework
-- `rayon` - Parallel processing
 - `serde` - Serialization
 
 ### Key NPM Packages

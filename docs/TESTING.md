@@ -54,7 +54,7 @@ cargo test test_bounds_intersect
 
 Tests are located in `src-tauri/src/` and cover:
 
-- **Tile extraction** (`gdal/tile_extractor.rs`): Coordinate conversion, bounds intersection, stretch calculations
+- **Tile extraction** (`geo/tile_extractor.rs`): Coordinate conversion, bounds intersection, stretch calculations
 - **Histogram computation** (`commands/raster.rs`): Histogram binning, nodata handling
 - **STAC API** (`commands/stac.rs`): Data structure serialization/deserialization, URL construction, extent parsing
 

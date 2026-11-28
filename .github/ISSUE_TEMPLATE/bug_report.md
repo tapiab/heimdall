@@ -32,7 +32,6 @@ If applicable, add screenshots to help explain your problem.
 
 - **OS**: [e.g., macOS 14.0, Windows 11, Ubuntu 24.04]
 - **Heimdall Version**: [e.g., 0.1.0]
-- **GDAL Version**: [e.g., 3.8.0]
 
 ## File Information (if applicable)
 
