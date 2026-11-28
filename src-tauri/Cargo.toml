@@ -15,28 +15,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lru = "0.12"
 uuid = { version = "1", features = ["v4"] }
-thiserror = "1"
-chrono = "0.4"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 url = "2"
 base64 = "0.22"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
-rayon = "1.10"
 dirs = "6"
 # Pure-Rust raster/vector I/O replacing GDAL. Pinned to the upstream commit that
 # completes the features Heimdall needs (see opengeos/terrio#1198-#1398).
 terrio = { git = "https://github.com/opengeos/terrio", rev = "a2d0f4e153944f0cb2bfba4c408b9f3a279f1ec2", default-features = false, features = ["geotiff", "remote", "ring-fallback", "jp2", "netcdf-hdf5", "lzma", "lerc", "jxl", "flatgeobuf", "sqlite"] }
-
-# GDAL: pin to PR #714 (fix: support GDAL 3.13) until merged into georust/gdal.
-# Use bindgen on non-Windows; pre-built bindings on Windows.
-[target.'cfg(not(target_os = "windows"))'.dependencies]
-gdal = { git = "https://github.com/AlexanderWillner/gdal", rev = "bc255dce662300a70d64b64be7c641912f48e780", features = ["bindgen"] }
-gdal-sys = { git = "https://github.com/AlexanderWillner/gdal", rev = "bc255dce662300a70d64b64be7c641912f48e780", features = ["bindgen"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-gdal = { git = "https://github.com/AlexanderWillner/gdal", rev = "bc255dce662300a70d64b64be7c641912f48e780" }
-gdal-sys = { git = "https://github.com/AlexanderWillner/gdal", rev = "bc255dce662300a70d64b64be7c641912f48e780" }
 
 [profile.release]
 # Use "debuginfo" instead of true to keep symbols needed by Tauri bundler

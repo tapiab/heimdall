@@ -2,8 +2,7 @@
 //! along a polyline, every band) and region statistics (per-band summary of
 //! a pixel window).
 
-use gdal::raster::ResampleAlg;
-use gdal::Dataset;
+use crate::geo::dataset_cache::Raster;
 use serde::Serialize;
 
 /// Upper bound on profile samples; longer lines are sampled more sparsely
@@ -78,10 +77,10 @@ fn valid(value: f64, nodata: Option<f64>) -> bool {
 /// Values of every band at integer pixel positions: `result[band][sample]`,
 /// `None` outside the raster or for nodata.
 pub fn read_band_values(
-    dataset: &Dataset,
+    raster: &mut Raster,
     pixels: &[(i64, i64)],
 ) -> Result<Vec<Vec<Option<f64>>>, String> {
-    let (width, height) = dataset.raster_size();
+    let (width, height) = (raster.width(), raster.height());
     let inside = |&(x, y): &(i64, i64)| x >= 0 && y >= 0 && x < width as i64 && y < height as i64;
 
     // Bounding window of the in-raster samples
@@ -95,40 +94,38 @@ pub fn read_band_values(
         },
     );
 
-    let mut result = Vec::with_capacity(dataset.raster_count());
-    for band_index in 1..=dataset.raster_count() {
-        let band = dataset
-            .rasterband(band_index)
-            .map_err(|e| format!("Failed to get band {}: {}", band_index, e))?;
-        let nodata = band.no_data_value();
-        let mut values = vec![None; pixels.len()];
-
-        if let Some((x0, y0, x1, y1)) = bbox {
-            let (w, h) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
-            if w * h <= PROFILE_WINDOW_BUDGET {
-                let buffer = band
-                    .read_as::<f64>((x0 as isize, y0 as isize), (w, h), (w, h), None)
-                    .map_err(|e| format!("Failed to read band {}: {}", band_index, e))?;
-                let data = buffer.data();
-                for (slot, p) in values.iter_mut().zip(pixels) {
-                    if inside(p) {
-                        let v = data[(p.1 - y0) as usize * w + (p.0 - x0) as usize];
-                        *slot = valid(v, nodata).then_some(v);
-                    }
-                }
-            } else {
-                for (slot, p) in values.iter_mut().zip(pixels) {
-                    if inside(p) {
-                        let buffer = band
-                            .read_as::<f64>((p.0 as isize, p.1 as isize), (1, 1), (1, 1), None)
-                            .map_err(|e| format!("Failed to read band {}: {}", band_index, e))?;
-                        let v = buffer.data()[0];
-                        *slot = valid(v, nodata).then_some(v);
-                    }
+    let band_count = raster.band_count();
+    let mut result = vec![vec![None; pixels.len()]; band_count];
+    let Some((x0, y0, x1, y1)) = bbox else {
+        return Ok(result);
+    };
+    let bands: Vec<usize> = (1..=band_count).collect();
+    let nodata: Vec<Option<f64>> = bands.iter().map(|&b| raster.band_nodata(b)).collect();
+    let (w, h) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
+    if w * h <= PROFILE_WINDOW_BUDGET {
+        let data = raster
+            .read_f64(&bands, x0 as usize, y0 as usize, w, h)
+            .map_err(|e| format!("Failed to read bands: {}", e))?;
+        for (k, values) in result.iter_mut().enumerate() {
+            let plane = &data[k * w * h..(k + 1) * w * h];
+            for (slot, p) in values.iter_mut().zip(pixels) {
+                if inside(p) {
+                    let v = plane[(p.1 - y0) as usize * w + (p.0 - x0) as usize];
+                    *slot = valid(v, nodata[k]).then_some(v);
                 }
             }
         }
-        result.push(values);
+    } else {
+        for (i, p) in pixels.iter().enumerate() {
+            if inside(p) {
+                let data = raster
+                    .read_f64(&bands, p.0 as usize, p.1 as usize, 1, 1)
+                    .map_err(|e| format!("Failed to read bands: {}", e))?;
+                for (k, &v) in data.iter().enumerate() {
+                    result[k][i] = valid(v, nodata[k]).then_some(v);
+                }
+            }
+        }
     }
     Ok(result)
 }
@@ -228,13 +225,13 @@ pub fn summarize(band: usize, samples: &[f64], nodata: Option<f64>) -> RegionBan
 /// one pixel, clipped to the raster. Windows over `REGION_SAMPLE_BUDGET` pixels are decimated
 /// (nearest neighbour) to stay within it.
 pub fn region_statistics(
-    dataset: &Dataset,
+    raster: &mut Raster,
     x0: f64,
     y0: f64,
     x1: f64,
     y1: f64,
 ) -> Result<RegionStatistics, String> {
-    let (width, height) = dataset.raster_size();
+    let (width, height) = (raster.width(), raster.height());
     // At least one pixel, so a click (zero-size box) reads the pixel under it
     let (lx, ty) = (x0.min(x1).floor(), y0.min(y1).floor());
     let (rx, by) = (
@@ -255,21 +252,29 @@ pub fn region_statistics(
         .max(1.0) as usize;
     let (read_w, read_h) = (w.div_ceil(step), h.div_ceil(step));
 
-    let mut bands = Vec::with_capacity(dataset.raster_count());
-    for band_index in 1..=dataset.raster_count() {
-        let band = dataset
-            .rasterband(band_index)
-            .map_err(|e| format!("Failed to get band {}: {}", band_index, e))?;
-        let buffer = band
-            .read_as::<f64>(
-                (left as isize, top as isize),
-                (w, h),
-                (read_w, read_h),
-                Some(ResampleAlg::NearestNeighbour),
-            )
-            .map_err(|e| format!("Failed to read band {}: {}", band_index, e))?;
-        bands.push(summarize(band_index, buffer.data(), band.no_data_value()));
+    let band_indexes: Vec<usize> = (1..=raster.band_count()).collect();
+    let data = if step == 1 {
+        raster.read_f64(&band_indexes, left, top, w, h)
+    } else {
+        raster.read_resampled_f64(
+            &band_indexes,
+            (left as f64, top as f64, w as f64, h as f64),
+            (read_w, read_h),
+        )
     }
+    .map_err(|e| format!("Failed to read bands: {}", e))?;
+    let plane = read_w * read_h;
+    let bands = band_indexes
+        .iter()
+        .enumerate()
+        .map(|(k, &band)| {
+            summarize(
+                band,
+                &data[k * plane..(k + 1) * plane],
+                raster.band_nodata(band),
+            )
+        })
+        .collect();
 
     Ok(RegionStatistics {
         x: left,
@@ -284,19 +289,7 @@ pub fn region_statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn mem_dataset(w: usize, h: usize, bands: &[Vec<u16>]) -> Dataset {
-        let driver = gdal::DriverManager::get_driver_by_name("MEM").unwrap();
-        let ds = driver
-            .create_with_band_type::<u16, _>("", w, h, bands.len())
-            .unwrap();
-        for (i, data) in bands.iter().enumerate() {
-            let mut band = ds.rasterband(i + 1).unwrap();
-            let mut buf = gdal::raster::Buffer::new((w, h), data.clone());
-            band.write((0, 0), (w, h), &mut buf).unwrap();
-        }
-        ds
-    }
+    use crate::geo::georef::fixtures::mem_raster;
 
     #[test]
     fn test_sample_polyline_one_per_pixel() {
@@ -328,12 +321,8 @@ mod tests {
     fn test_read_band_values_all_bands() {
         let a: Vec<u16> = (0..16).collect();
         let b: Vec<u16> = (0..16).map(|v| v * 10).collect();
-        let ds = mem_dataset(4, 4, &[a, b]);
-        ds.rasterband(2)
-            .unwrap()
-            .set_no_data_value(Some(50.0))
-            .unwrap();
-        let values = read_band_values(&ds, &[(1, 0), (1, 1), (9, 9)]).unwrap();
+        let mut r = mem_raster(4, 4, &[a, b], &[None, Some(50.0)]);
+        let values = read_band_values(&mut r, &[(1, 0), (1, 1), (9, 9)]).unwrap();
         assert_eq!(values[0], vec![Some(1.0), Some(5.0), None]);
         assert_eq!(values[1], vec![Some(10.0), None, None]);
     }
@@ -356,23 +345,23 @@ mod tests {
     #[test]
     fn test_region_statistics_window() {
         let data: Vec<u16> = (0..100).collect();
-        let ds = mem_dataset(10, 10, &[data]);
+        let mut ds = mem_raster(10, 10, &[data], &[]);
         // Columns 2..4, rows 1..3 → 12, 13, 22, 23
-        let r = region_statistics(&ds, 4.0, 3.0, 2.0, 1.0).unwrap();
+        let r = region_statistics(&mut ds, 4.0, 3.0, 2.0, 1.0).unwrap();
         assert_eq!((r.x, r.y, r.width, r.height, r.step), (2, 1, 2, 2, 1));
         assert_eq!(r.bands[0].mean, Some(17.5));
         assert_eq!((r.bands[0].min, r.bands[0].max), (Some(12.0), Some(23.0)));
 
         // Clipped to the raster
-        let clipped = region_statistics(&ds, -5.0, -5.0, 2.0, 1.0).unwrap();
+        let clipped = region_statistics(&mut ds, -5.0, -5.0, 2.0, 1.0).unwrap();
         assert_eq!(
             (clipped.x, clipped.y, clipped.width, clipped.height),
             (0, 0, 2, 1)
         );
-        assert!(region_statistics(&ds, 20.0, 20.0, 30.0, 30.0).is_err());
+        assert!(region_statistics(&mut ds, 20.0, 20.0, 30.0, 30.0).is_err());
 
         // A point reads the pixel under it
-        let point = region_statistics(&ds, 3.0, 5.0, 3.0, 5.0).unwrap();
+        let point = region_statistics(&mut ds, 3.0, 5.0, 3.0, 5.0).unwrap();
         assert_eq!((point.width, point.height), (1, 1));
         assert_eq!(point.bands[0].mean, Some(53.0));
     }

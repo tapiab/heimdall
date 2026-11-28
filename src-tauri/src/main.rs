@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod gdal;
+mod geo;
 
 use commands::app::{get_version, read_config, write_config};
 use commands::georef::{apply_georeference, calculate_transformation};
@@ -16,95 +16,32 @@ use commands::stac::{
     get_static_catalog_children, list_stac_collections, open_stac_asset, search_stac_items,
 };
 use commands::vector::open_vector;
-use gdal::dataset_cache::DatasetCache;
+use geo::dataset_cache::DatasetCache;
 
-/// Initialize GDAL configuration for remote file access via /vsicurl/
-fn init_gdal_for_remote_access() {
-    use ::gdal::{config, DriverManager};
-
-    // Set environment variables BEFORE any GDAL calls
-    // This ensures they're picked up during GDAL initialization
-
-    // For bundled .app on macOS, set GDAL_DATA, PROJ_LIB, and CURL_CA_BUNDLE
-    // to the bundled Resources directory. When launched from Finder, the process
-    // gets a minimal environment with no Homebrew paths.
-    #[cfg(target_os = "macos")]
-    {
-        // Detect bundled app: the binary is at .app/Contents/MacOS/heimdall
-        // Resources are at .app/Contents/Resources/
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(macos_dir) = exe.parent() {
-                let resources = macos_dir
-                    .parent()
-                    .map(|contents| contents.join("Resources"));
-                if let Some(res) = resources {
-                    let gdal_data = res.join("gdal");
-                    if gdal_data.exists() && std::env::var("GDAL_DATA").is_err() {
-                        std::env::set_var("GDAL_DATA", &gdal_data);
-                        println!("[GDAL] Set GDAL_DATA={}", gdal_data.display());
-                    }
-                    let proj_data = res.join("proj");
-                    if proj_data.exists() && std::env::var("PROJ_LIB").is_err() {
-                        std::env::set_var("PROJ_LIB", &proj_data);
-                        println!("[GDAL] Set PROJ_LIB={}", proj_data.display());
-                    }
-                }
-            }
-        }
-
-        if std::env::var("CURL_CA_BUNDLE").is_err() {
-            let candidates = [
-                "/etc/ssl/cert.pem",
-                "/opt/homebrew/etc/ca-certificates/cert.pem",
-                "/usr/local/etc/ca-certificates/cert.pem",
-            ];
-            for path in &candidates {
-                if std::path::Path::new(path).exists() {
-                    std::env::set_var("CURL_CA_BUNDLE", path);
-                    println!("[GDAL] Set CURL_CA_BUNDLE={}", path);
-                    break;
-                }
-            }
+/// Configure terrio's remote reads and block cache. Must run before any raster
+/// is opened: the cache size is read once.
+fn init_terrio() {
+    let defaults = [
+        // Decoded block cache, in MB (also read by terrio as GDAL_CACHEMAX).
+        ("TERRIO_CACHEMAX", "512"),
+        (
+            "TERRIO_HTTP_USERAGENT",
+            concat!("Heimdall/", env!("CARGO_PKG_VERSION")),
+        ),
+        ("TERRIO_HTTP_CONNECTTIMEOUT", "60"),
+        ("TERRIO_HTTP_TIMEOUT", "120"),
+        // 512 KB range requests instead of 16 KB: far fewer round trips on COGs.
+        ("CPL_VSIL_CURL_CHUNK_SIZE", "524288"),
+        ("CPL_VSIL_CURL_CACHE_SIZE", "200000000"),
+        // Signed asset URLs (S3, Planetary Computer) redirect to other hosts.
+        ("TERRIO_HTTP_FOLLOW_CROSS_ORIGIN", "YES"),
+    ];
+    for (key, value) in defaults {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
         }
     }
-
-    std::env::set_var("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR");
-    std::env::set_var("GDAL_HTTP_USERAGENT", "Heimdall/0.3 GDAL");
-    std::env::set_var("GDAL_HTTP_CONNECTTIMEOUT", "60");
-    std::env::set_var("GDAL_HTTP_TIMEOUT", "120");
-    std::env::set_var("VSI_CACHE", "TRUE");
-    std::env::set_var("VSI_CACHE_SIZE", "200000000");
-    std::env::set_var("GDAL_CACHEMAX", "512");
-    std::env::set_var("GDAL_HTTP_MERGE_CONSECUTIVE_REQUESTS", "YES");
-    std::env::set_var("CPL_VSIL_CURL_CHUNK_SIZE", "524288");
-    std::env::set_var(
-        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS",
-        ".tif,.tiff,.TIF,.TIFF,.vrt,.VRT,.jp2,.JP2,.j2k,.J2K",
-    );
-
-    // Force driver registration - this triggers GDAL initialization
-    let _driver_count = DriverManager::count();
-
-    // Also set via config API for good measure
-    let _ = config::set_config_option("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR");
-    let _ = config::set_config_option("GDAL_HTTP_USERAGENT", "Heimdall/0.3 GDAL");
-    let _ = config::set_config_option("GDAL_HTTP_CONNECTTIMEOUT", "60");
-    let _ = config::set_config_option("GDAL_HTTP_TIMEOUT", "120");
-    let _ = config::set_config_option("VSI_CACHE", "TRUE");
-    let _ = config::set_config_option("VSI_CACHE_SIZE", "200000000"); // 200MB raw HTTP byte cache
-    let _ = config::set_config_option("GDAL_CACHEMAX", "512"); // 512MB decoded block cache
-    let _ = config::set_config_option("GDAL_HTTP_MERGE_CONSECUTIVE_REQUESTS", "YES");
-    let _ = config::set_config_option("CPL_VSIL_CURL_CHUNK_SIZE", "524288"); // 512KB vs 16KB default
-    let _ = config::set_config_option(
-        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS",
-        ".tif,.tiff,.TIF,.TIFF,.vrt,.VRT,.jp2,.JP2,.j2k,.J2K",
-    );
-
-    println!(
-        "[GDAL] Initialized for remote access with {} drivers (GDAL {})",
-        _driver_count,
-        ::gdal::version::version_info("VERSION_NUM")
-    );
+    println!("[terrio] Initialized for remote access");
 }
 
 fn main() {
@@ -115,9 +52,8 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    // Initialize GDAL settings for remote file access
-    // This must be done before any GDAL operations
-    init_gdal_for_remote_access();
+    // Before any raster is opened
+    init_terrio();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

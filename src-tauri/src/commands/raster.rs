@@ -1,19 +1,19 @@
 #![allow(clippy::too_many_arguments)]
 
-use crate::gdal::analysis::{self, RegionStatistics};
-use crate::gdal::dataset_cache::DatasetCache;
-use crate::gdal::georef::{self, GeorefMethod};
-use crate::gdal::image_stats::{self, ImageStatistics, Percentiles};
-use crate::gdal::tile_extractor::{
-    color_interpretation, extract_raw_pixel_tile, extract_raw_tile, TileRequest,
+use crate::geo::analysis::{self, RegionStatistics};
+use crate::geo::dataset_cache::{DatasetCache, Raster};
+use crate::geo::georef::{self, GeorefMethod};
+use crate::geo::image_stats::{self, ImageStatistics, Percentiles};
+use crate::geo::tile_extractor::{
+    extract_raw_pixel_tile, extract_raw_tile, lonlat_bbox, native_corners, TileRequest,
 };
-use crate::gdal::{online_dem, overview};
-use gdal::spatial_ref::{CoordTransform, SpatialRef};
-use gdal::Dataset;
+use crate::geo::{online_dem, overview};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, State};
+use terrio::crs::{SpatialRef, Transformer};
+use terrio::DataType;
 
 static FIRST_TILE_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -54,18 +54,21 @@ pub struct BandStats {
     pub significant_bits: Option<u32>,
 }
 
-/// Bits used by an unsigned integer band, from NBITS (e.g. 12 or 14-bit data
-/// in 16-bit containers) or the data type size.
-pub(crate) fn significant_bits(band: &gdal::raster::RasterBand) -> Option<u32> {
-    use gdal::Metadata;
-    let band_type = band.band_type();
-    if !band_type.is_integer() || band_type.is_signed() {
-        return None;
-    }
-    let type_bits = u32::from(band_type.bits());
-    let nbits = band
-        .metadata_item("NBITS", "IMAGE_STRUCTURE")
+/// Bits used by an unsigned integer band (1-indexed), from NBITS (e.g. 12 or
+/// 14-bit data in 16-bit containers) or the data type size.
+pub(crate) fn significant_bits(raster: &Raster, band: usize) -> Option<u32> {
+    let type_bits = match raster.lazy.band_data_type(band) {
+        DataType::U8 => 8,
+        DataType::U16 => 16,
+        DataType::U32 => 32,
+        DataType::U64 => 64,
+        _ => return None,
+    };
+    let nbits = raster
+        .lazy
+        .band_metadata_item(band, "NBITS", "IMAGE_STRUCTURE")
         .and_then(|v| v.trim().parse::<u32>().ok())
+        .or_else(|| raster.lazy.sample_bits().map(u32::from))
         .filter(|&n| n > 0 && n <= type_bits);
     Some(nbits.unwrap_or(type_bits))
 }
@@ -128,149 +131,70 @@ pub fn compute_histogram_bins(
     (counts, bin_edges)
 }
 
-/// Calculate bounds in native CRS.
-///
-/// Uses the full affine geotransform including shear terms (gt[2], gt[4]) so
-/// that rotated rasters yield a bbox covering all four actual corners. Earlier
-/// versions used only gt[0]/gt[1]/gt[3]/gt[5], which clipped a triangle off
-/// rotated UTM orthos.
-fn calculate_native_bounds(dataset: &Dataset) -> Result<[f64; 4], String> {
-    let gt = dataset
-        .geo_transform()
-        .map_err(|e| format!("Failed to get geotransform: {}", e))?;
-
-    let (width, height) = dataset.raster_size();
-    let (w, h) = (width as f64, height as f64);
-
-    // World coordinates of the four pixel corners.
-    let corners = [
-        (gt[0], gt[3]),
-        (gt[0] + w * gt[1], gt[3] + w * gt[4]),
-        (gt[0] + h * gt[2], gt[3] + h * gt[5]),
-        (gt[0] + w * gt[1] + h * gt[2], gt[3] + w * gt[4] + h * gt[5]),
+/// Bounds in the native CRS of the four pixel corners, including shear
+/// terms, so rotated rasters yield a bbox covering all four actual corners.
+fn calculate_native_bounds(raster: &Raster) -> [f64; 4] {
+    let corners = native_corners(raster);
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
     ];
-
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
     for (x, y) in corners {
-        if x < min_x {
-            min_x = x;
-        }
-        if x > max_x {
-            max_x = x;
-        }
-        if y < min_y {
-            min_y = y;
-        }
-        if y > max_y {
-            max_y = y;
-        }
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
     }
-
-    Ok([min_x, min_y, max_x, max_y])
+    b
 }
 
-/// Transform bounds from native CRS to EPSG:4326
-fn transform_bounds_to_4326(
-    dataset: &Dataset,
-    native_bounds: [f64; 4],
-) -> Result<[f64; 4], String> {
-    let projection = dataset.projection();
-
-    // If no projection or already in geographic CRS, assume it's lat/lon
-    if projection.is_empty() {
-        return Ok(native_bounds);
-    }
-
-    let source_srs = SpatialRef::from_wkt(&projection)
-        .map_err(|e| format!("Failed to parse source SRS: {}", e))?;
-
-    // Check if already geographic (lat/lon)
-    if source_srs.is_geographic() {
-        return Ok(native_bounds);
-    }
-
-    let mut target_srs = SpatialRef::from_epsg(4326)
-        .map_err(|e| format!("Failed to create EPSG:4326 SRS: {}", e))?;
-
-    // Force traditional GIS axis order (lon, lat) instead of authority-compliant (lat, lon)
-    target_srs
-        .set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-
-    let transform = CoordTransform::new(&source_srs, &target_srs)
-        .map_err(|e| format!("Failed to create coordinate transform: {}", e))?;
-
-    // Transform corners (x=easting, y=northing in UTM)
-    let mut xs = vec![
-        native_bounds[0],
-        native_bounds[2],
-        native_bounds[0],
-        native_bounds[2],
+/// Transform native bounds to EPSG:4326 `[minLon, minLat, maxLon, maxLat]`.
+fn transform_bounds_to_4326(raster: &Raster, native: [f64; 4]) -> Result<[f64; 4], String> {
+    let corners = [
+        (native[0], native[1]),
+        (native[2], native[1]),
+        (native[0], native[3]),
+        (native[2], native[3]),
     ];
-    let mut ys = vec![
-        native_bounds[1],
-        native_bounds[1],
-        native_bounds[3],
-        native_bounds[3],
-    ];
-
-    transform
-        .transform_coords(&mut xs, &mut ys, &mut [])
-        .map_err(|e| format!("Failed to transform coordinates: {}", e))?;
-
-    // After transform with TraditionalGisOrder: xs = longitudes, ys = latitudes
-    let min_lon = xs.iter().cloned().fold(f64::INFINITY, f64::min);
-    let max_lon = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let min_lat = ys.iter().cloned().fold(f64::INFINITY, f64::min);
-    let max_lat = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-    // Return as [minLon, minLat, maxLon, maxLat] for MapLibre
-    Ok([min_lon, min_lat, max_lon, max_lat])
+    lonlat_bbox(&raster.lazy.crs(), &corners)
 }
 
-/// Compute statistics for all bands
 /// Bands tagged Red, Green and Blue by their color interpretation, in that
 /// order (1-indexed). `None` unless all three are tagged: a multispectral file
 /// often stores them out of order (e.g. B, G, R after an untagged band).
-pub(crate) fn tagged_rgb_bands(dataset: &Dataset) -> Option<[usize; 3]> {
-    use gdal::raster::ColorInterpretation::{BlueBand, GreenBand, RedBand};
-    let find = |wanted| {
-        (1..=dataset.raster_count()).find(|&i| {
-            dataset
-                .rasterband(i)
-                .ok()
-                .and_then(|band| color_interpretation(&band))
-                .as_ref()
-                == Some(&wanted)
-        })
-    };
-    Some([find(RedBand)?, find(GreenBand)?, find(BlueBand)?])
+pub(crate) fn tagged_rgb_bands(raster: &Raster) -> Option<[usize; 3]> {
+    let find =
+        |wanted: &str| (1..=raster.band_count()).find(|&i| raster.color_interp(i) == Some(wanted));
+    Some([find("Red")?, find("Green")?, find("Blue")?])
 }
 
-fn compute_band_stats(dataset: &Dataset) -> Vec<BandStats> {
-    let band_count = dataset.raster_count();
-    let mut stats = Vec::new();
+/// Approximate min/max of a 1-indexed band: stored statistics, else an
+/// overview, else sampled blocks (GDAL's approximate ComputeRasterMinMax).
+fn band_min_max(raster: &mut Raster, band: usize) -> Result<(f64, f64), String> {
+    raster
+        .lazy
+        .approx_min_max(band)
+        .map_err(|e| format!("Failed to compute statistics: {}", e))?
+        .ok_or_else(|| format!("Band {} has no valid pixels", band))
+}
 
-    for i in 1..=band_count {
-        if let Ok(band) = dataset.rasterband(i) {
-            if let Ok(min_max) = band.compute_raster_min_max(true) {
-                let mean = (min_max.min + min_max.max) / 2.0;
-                let std_dev = (min_max.max - min_max.min) / 4.0;
-                stats.push(BandStats {
-                    band: i,
-                    min: min_max.min,
-                    max: min_max.max,
-                    mean,
-                    std_dev,
-                    significant_bits: significant_bits(&band),
-                });
-            }
-        }
-    }
+/// Stats of a band, with mean and std_dev estimated from min/max.
+fn band_stats(raster: &mut Raster, band: usize) -> Result<BandStats, String> {
+    let (min, max) = band_min_max(raster, band)?;
+    Ok(BandStats {
+        band,
+        min,
+        max,
+        mean: (min + max) / 2.0,
+        std_dev: (max - min) / 4.0,
+        significant_bits: significant_bits(raster, band),
+    })
+}
 
-    stats
+/// Compute statistics for all bands
+fn compute_band_stats(raster: &mut Raster) -> Vec<BandStats> {
+    (1..=raster.band_count())
+        .filter_map(|band| band_stats(raster, band).ok())
+        .collect()
 }
 
 /// Open a raster file and return metadata
@@ -279,10 +203,16 @@ pub async fn open_raster(
     path: String,
     state: State<'_, DatasetCache>,
 ) -> Result<RasterMetadata, String> {
-    let dataset = Dataset::open(&path).map_err(|e| format!("Failed to open raster: {}", e))?;
     let id = uuid::Uuid::new_v4().to_string();
-    let metadata = raster_metadata(&dataset, id.clone(), path.clone())?;
-    state.add(id, path, dataset);
+    let (raster, metadata) = tokio::task::spawn_blocking(move || {
+        let mut raster =
+            Raster::open(&path).map_err(|e| format!("Failed to open raster: {}", e))?;
+        let metadata = raster_metadata(&mut raster, id, path)?;
+        Ok::<_, String>((raster, metadata))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.add(metadata.id.clone(), raster);
     Ok(metadata)
 }
 
@@ -294,33 +224,52 @@ pub async fn reload_raster(
     state: State<'_, DatasetCache>,
 ) -> Result<RasterMetadata, String> {
     let path = state.get_path(&id).ok_or("Dataset not found")?;
-    let dataset = Dataset::open(&path).map_err(|e| format!("Failed to reopen raster: {}", e))?;
-    let metadata = raster_metadata(&dataset, id.clone(), path.clone())?;
-    state.add(id, path, dataset);
+    let (raster, metadata) = tokio::task::spawn_blocking(move || {
+        let mut raster =
+            Raster::open(&path).map_err(|e| format!("Failed to reopen raster: {}", e))?;
+        let metadata = raster_metadata(&mut raster, id, path)?;
+        Ok::<_, String>((raster, metadata))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.add(metadata.id.clone(), raster);
     Ok(metadata)
 }
 
 /// Metadata of an open raster, as returned to the frontend.
-fn raster_metadata(dataset: &Dataset, id: String, path: String) -> Result<RasterMetadata, String> {
-    let (width, height) = dataset.raster_size();
-    let bands = dataset.raster_count();
-    let method = georef::georef_method(dataset);
+fn raster_metadata(
+    raster: &mut Raster,
+    id: String,
+    path: String,
+) -> Result<RasterMetadata, String> {
+    let band_stats = compute_band_stats(raster);
+    raster_metadata_with_stats(raster, id, path, band_stats)
+}
+
+/// `raster_metadata` with band statistics computed by the caller.
+pub(crate) fn raster_metadata_with_stats(
+    raster: &mut Raster,
+    id: String,
+    path: String,
+    band_stats: Vec<BandStats>,
+) -> Result<RasterMetadata, String> {
+    let (width, height) = (raster.width(), raster.height());
+    let bands = raster.band_count();
+    let method = georef::georef_method(raster);
     let georeferenced = method != GeorefMethod::None;
 
     let (bounds, native_bounds, pixel_size) = if method == GeorefMethod::Rpc {
         // RPC footprint is already lon/lat; pixel size is an approximate GSD in degrees.
-        let bounds = georef::rpc_geo_bounds(dataset)?;
+        let bounds = georef::rpc_geo_bounds(raster)?;
         let pixel_size = [
             (bounds[2] - bounds[0]) / width as f64,
             (bounds[3] - bounds[1]) / height as f64,
         ];
         (bounds, bounds, pixel_size)
     } else if georeferenced {
-        let native_bounds = calculate_native_bounds(dataset)?;
-        let bounds = transform_bounds_to_4326(dataset, native_bounds)?;
-        let gt = dataset
-            .geo_transform()
-            .map_err(|e| format!("Failed to get geotransform: {}", e))?;
+        let native_bounds = calculate_native_bounds(raster);
+        let bounds = transform_bounds_to_4326(raster, native_bounds)?;
+        let gt = raster.lazy.geo_transform();
         (bounds, native_bounds, [gt[1].abs(), gt[5].abs()])
     } else {
         // Non-georeferenced: use pixel coordinates
@@ -328,12 +277,8 @@ fn raster_metadata(dataset: &Dataset, id: String, path: String) -> Result<Raster
         (pixel_bounds, pixel_bounds, [1.0, 1.0])
     };
 
-    let projection = dataset.projection();
-
-    let nodata = dataset.rasterband(1).ok().and_then(|b| b.no_data_value());
-
-    // Compute stats for all bands
-    let band_stats = compute_band_stats(dataset);
+    let projection = raster.lazy.crs().to_wkt().unwrap_or_default();
+    let nodata = raster.band_nodata(1);
 
     Ok(RasterMetadata {
         id,
@@ -348,9 +293,9 @@ fn raster_metadata(dataset: &Dataset, id: String, path: String) -> Result<Raster
         band_stats,
         is_georeferenced: georeferenced,
         georef_method: method,
-        rpc_default_height: georef::rpc_default_height(dataset),
-        suggest_overviews: overview::should_suggest_overviews(dataset, &path),
-        rgb_bands: tagged_rgb_bands(dataset),
+        rpc_default_height: georef::rpc_default_height(raster),
+        suggest_overviews: overview::should_suggest_overviews(raster, &path),
+        rgb_bands: tagged_rgb_bands(raster),
         path,
     })
 }
@@ -377,14 +322,14 @@ pub async fn set_rpc_elevation(
         }
         let dem_path = dem_path.filter(|p| !p.trim().is_empty());
         if let Some(dem) = &dem_path {
-            let dem_ds = Dataset::open(dem).map_err(|e| format!("Failed to open DEM: {}", e))?;
-            if !georef::has_geotransform(&dem_ds) {
+            let dem_raster = Raster::open(dem).map_err(|e| format!("Failed to open DEM: {}", e))?;
+            if !georef::has_geotransform(&dem_raster) {
                 return Err("DEM has no georeferencing".to_string());
             }
         }
 
         let guard = pool.checkout();
-        if georef::georef_method(&guard.0) != GeorefMethod::Rpc {
+        if georef::georef_method(&guard) != GeorefMethod::Rpc {
             return Err("Layer is not projected with RPC".to_string());
         }
 
@@ -398,7 +343,7 @@ pub async fn set_rpc_elevation(
                 dem_height_offset,
             },
         );
-        georef::rpc_geo_bounds(&guard.0).inspect_err(|_| {
+        georef::rpc_geo_bounds(&guard).inspect_err(|_| {
             georef::set_rpc_elevation(&path, previous);
         })
     })
@@ -430,14 +375,14 @@ pub async fn use_online_dem(
     tokio::task::spawn_blocking(move || {
         let path = pool.path().to_string();
         let guard = pool.checkout();
-        if georef::georef_method(&guard.0) != GeorefMethod::Rpc {
+        if georef::georef_method(&guard) != GeorefMethod::Rpc {
             return Err("Layer is not projected with RPC".to_string());
         }
 
         // Footprint at the model's mean height: good enough to pick DEM tiles.
         let previous = georef::get_rpc_elevation(&path);
         georef::set_rpc_elevation(&path, georef::RpcElevation::default());
-        let flat = georef::rpc_geo_bounds(&guard.0);
+        let flat = georef::rpc_geo_bounds(&guard);
         georef::set_rpc_elevation(&path, previous.clone());
         let flat = flat?;
 
@@ -455,7 +400,7 @@ pub async fn use_online_dem(
                 dem_height_offset,
             },
         );
-        match georef::rpc_geo_bounds(&guard.0) {
+        match georef::rpc_geo_bounds(&guard) {
             Ok(bounds) => Ok(OnlineDem {
                 dem_path,
                 dem_height_offset,
@@ -536,7 +481,7 @@ pub async fn get_raw_tile(
     }
     let pool = state.get_pool(&id).ok_or("Dataset not found")?;
     let bytes = tokio::task::spawn_blocking(move || {
-        let guard = pool.checkout();
+        let mut guard = pool.checkout();
         let request = TileRequest {
             x,
             y,
@@ -544,9 +489,9 @@ pub async fn get_raw_tile(
             tile_size: 256,
         };
         let samples = if pixel {
-            extract_raw_pixel_tile(&guard.0, &request, &bands)?
+            extract_raw_pixel_tile(&mut guard, &request, &bands)?
         } else {
-            extract_raw_tile(&guard.0, &request, &bands)?
+            extract_raw_tile(&mut guard, &request, &bands)?
         };
         Ok::<_, String>(
             samples
@@ -566,33 +511,10 @@ pub async fn get_raster_stats(
     band: i32,
     state: State<'_, DatasetCache>,
 ) -> Result<BandStats, String> {
-    let ds_pool = state.get_pool(&id).ok_or("Dataset not found")?;
-    let ds_guard = ds_pool.checkout();
-    let dataset = &ds_guard.0;
-
-    let rasterband = dataset
-        .rasterband(band as usize)
-        .map_err(|e| format!("Failed to get band {}: {}", band, e))?;
-
-    // Try to get pre-computed statistics, otherwise compute them
-    let stats = rasterband
-        .compute_raster_min_max(true)
-        .map_err(|e| format!("Failed to compute statistics: {}", e))?;
-
-    let min = stats.min;
-    let max = stats.max;
-    // Estimate mean and std_dev from min/max
-    let mean = (min + max) / 2.0;
-    let std_dev = (max - min) / 4.0;
-
-    Ok(BandStats {
-        band: band as usize,
-        min,
-        max,
-        mean,
-        std_dev,
-        significant_bits: significant_bits(&rasterband),
-    })
+    let pool = state.get_pool(&id).ok_or("Dataset not found")?;
+    tokio::task::spawn_blocking(move || band_stats(&mut pool.checkout(), band as usize))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Get histogram for a band
@@ -603,60 +525,41 @@ pub async fn get_histogram(
     num_bins: Option<usize>,
     state: State<'_, DatasetCache>,
 ) -> Result<HistogramData, String> {
-    use gdal::raster::ResampleAlg;
-
-    let ds_pool = state.get_pool(&id).ok_or("Dataset not found")?;
-    // Blocking GDAL read: keep it off the async runtime (runs on every layer open)
+    let pool = state.get_pool(&id).ok_or("Dataset not found")?;
+    // Blocking read: keep it off the async runtime (runs on every layer open)
     tokio::task::spawn_blocking(move || {
-        let ds_guard = ds_pool.checkout();
-        let dataset = &ds_guard.0;
-
-        let rasterband = dataset
-            .rasterband(band as usize)
-            .map_err(|e| format!("Failed to get band {}: {}", band, e))?;
-
-        // Get band statistics for range
-        let stats = rasterband
-            .compute_raster_min_max(true)
-            .map_err(|e| format!("Failed to compute statistics: {}", e))?;
-
-        let min = stats.min;
-        let max = stats.max;
+        let mut raster = pool.checkout();
+        let band = band as usize;
+        let (min, max) = band_min_max(&mut raster, band)?;
         let bin_count = num_bins.unwrap_or(256);
 
-        // For large rasters, use decimation to sample
-        let (width, height) = dataset.raster_size();
+        // For large rasters, sample a decimated read (from an overview if any)
+        let (width, height) = (raster.width(), raster.height());
         let max_sample_size = 1024;
-
         let (read_width, read_height) = if width > max_sample_size || height > max_sample_size {
             let scale = (max_sample_size as f64 / width.max(height) as f64).min(1.0);
             (
-                (width as f64 * scale) as usize,
-                (height as f64 * scale) as usize,
+                ((width as f64 * scale) as usize).max(1),
+                ((height as f64 * scale) as usize).max(1),
             )
         } else {
             (width, height)
         };
 
-        // Read band data with resampling if needed
-        let nodata = rasterband.no_data_value();
-
-        let buffer = rasterband
-            .read_as::<f64>(
-                (0, 0),
-                (width, height),
+        let nodata = raster.band_nodata(band);
+        let values = raster
+            .read_resampled_f64(
+                &[band],
+                (0.0, 0.0, width as f64, height as f64),
                 (read_width, read_height),
-                Some(ResampleAlg::NearestNeighbour),
             )
             .map_err(|e| format!("Failed to read band data: {}", e))?;
 
-        // Compute histogram bins using extracted function
-        let (counts, bin_edges) =
-            compute_histogram_bins(buffer.data(), min, max, bin_count, nodata);
-        let percentiles = image_stats::percentiles(buffer.data(), nodata);
+        let (counts, bin_edges) = compute_histogram_bins(&values, min, max, bin_count, nodata);
+        let percentiles = image_stats::percentiles(&values, nodata);
 
         Ok(HistogramData {
-            band: band as usize,
+            band,
             min,
             max,
             bin_count,
@@ -680,12 +583,7 @@ pub async fn get_image_statistics(
 ) -> Result<ImageStatistics, String> {
     let pool = state.get_pool(&id).ok_or("Dataset not found")?;
     tokio::task::spawn_blocking(move || {
-        let guard = pool.checkout();
-        let rasterband = guard
-            .0
-            .rasterband(band as usize)
-            .map_err(|e| format!("Failed to get band {}: {}", band, e))?;
-        image_stats::compute_image_statistics(&rasterband, band as usize)
+        image_stats::compute_image_statistics(&mut pool.checkout(), band as usize)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -722,38 +620,24 @@ pub struct PixelBandValue {
 
 /// Map lon/lat points (EPSG:4326) to fractional pixel/line positions, through
 /// the RPC model or the geotransform (reprojecting into the native CRS first).
-fn lonlat_to_pixels(dataset: &Dataset, coords: &[[f64; 2]]) -> Result<Vec<(f64, f64)>, String> {
+fn lonlat_to_pixels(raster: &Raster, coords: &[[f64; 2]]) -> Result<Vec<(f64, f64)>, String> {
     let mut xs: Vec<f64> = coords.iter().map(|c| c[0]).collect();
     let mut ys: Vec<f64> = coords.iter().map(|c| c[1]).collect();
 
-    if georef::georef_method(dataset) == GeorefMethod::Rpc {
-        georef::rpc_lonlat_to_pixel(dataset, &mut xs, &mut ys)?;
+    if georef::georef_method(raster) == GeorefMethod::Rpc {
+        georef::rpc_lonlat_to_pixel(raster, &mut xs, &mut ys)?;
         return Ok(xs.into_iter().zip(ys).collect());
     }
 
-    let gt = dataset
-        .geo_transform()
-        .map_err(|e| format!("Failed to get geotransform: {}", e))?;
-
-    let projection = dataset.projection();
-    if !projection.is_empty() {
-        let mut source_srs = SpatialRef::from_epsg(4326)
-            .map_err(|e| format!("Failed to create EPSG:4326 SRS: {}", e))?;
-        let mut target_srs = SpatialRef::from_wkt(&projection)
-            .map_err(|e| format!("Failed to parse target SRS: {}", e))?;
-
-        if !target_srs.is_geographic() {
-            // Traditional GIS order (lng, lat), not (lat, lng)
-            source_srs.set_axis_mapping_strategy(
-                gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder,
-            );
-            target_srs.set_axis_mapping_strategy(
-                gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder,
-            );
-            let transform = CoordTransform::new(&source_srs, &target_srs)
-                .map_err(|e| format!("Failed to create coordinate transform: {}", e))?;
-            transform
-                .transform_coords(&mut xs, &mut ys, &mut [])
+    let gt = raster.lazy.geo_transform();
+    let crs = raster.lazy.crs();
+    if !crs.is_unknown() && !crs.is_geographic() {
+        let wgs84 = SpatialRef::from_epsg(4326).map_err(|e| format!("EPSG:4326: {}", e))?;
+        let transform = Transformer::new(&wgs84, &crs)
+            .map_err(|e| format!("Failed to create coordinate transform: {}", e))?;
+        for (x, y) in xs.iter_mut().zip(ys.iter_mut()) {
+            (*x, *y) = transform
+                .transform(*x, *y)
                 .map_err(|e| format!("Failed to transform coordinates: {}", e))?;
         }
     }
@@ -778,8 +662,8 @@ fn lonlat_to_pixels(dataset: &Dataset, coords: &[[f64; 2]]) -> Result<Vec<(f64, 
 
 /// Map a lon/lat (EPSG:4326) point to integer pixel/line through the dataset's
 /// geotransform, reprojecting into its native CRS first when needed.
-fn geo_to_pixel(dataset: &Dataset, lng: f64, lat: f64) -> Result<(i32, i32), String> {
-    let (x, y) = lonlat_to_pixels(dataset, &[[lng, lat]])?[0];
+fn geo_to_pixel(raster: &Raster, lng: f64, lat: f64) -> Result<(i32, i32), String> {
+    let (x, y) = lonlat_to_pixels(raster, &[[lng, lat]])?[0];
     Ok((x.floor() as i32, y.floor() as i32))
 }
 
@@ -809,12 +693,12 @@ pub async fn get_band_profile(
 ) -> Result<BandProfile, String> {
     let pool = state.get_pool(&id).ok_or("Dataset not found")?;
     tokio::task::spawn_blocking(move || {
-        let guard = pool.checkout();
-        let dataset = &guard.0;
+        let mut guard = pool.checkout();
+        let raster = &mut *guard;
         let vertices = if pixel {
             coords.iter().map(|c| (c[0], c[1])).collect()
         } else {
-            lonlat_to_pixels(dataset, &coords)?
+            lonlat_to_pixels(raster, &coords)?
         };
         let samples = analysis::sample_polyline(&vertices, analysis::MAX_PROFILE_SAMPLES)?;
 
@@ -847,7 +731,7 @@ pub async fn get_band_profile(
             .iter()
             .map(|s| (s.x.floor() as i64, s.y.floor() as i64))
             .collect();
-        let values = analysis::read_band_values(dataset, &pixels)?;
+        let values = analysis::read_band_values(raster, &pixels)?;
         Ok(BandProfile {
             unit,
             total_distance,
@@ -873,12 +757,12 @@ pub async fn get_region_statistics(
 ) -> Result<RegionStatistics, String> {
     let pool = state.get_pool(&id).ok_or("Dataset not found")?;
     tokio::task::spawn_blocking(move || {
-        let guard = pool.checkout();
-        let dataset = &guard.0;
+        let mut guard = pool.checkout();
+        let raster = &mut *guard;
         let corners = if pixel {
             coords.iter().map(|c| (c[0], c[1])).collect()
         } else {
-            lonlat_to_pixels(dataset, &coords)?
+            lonlat_to_pixels(raster, &coords)?
         };
         if corners.len() < 2 {
             return Err("A region needs at least 2 corners".to_string());
@@ -887,7 +771,7 @@ pub async fn get_region_statistics(
         for (x, y) in corners {
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
         }
-        analysis::region_statistics(dataset, x0, y0, x1, y1)
+        analysis::region_statistics(raster, x0, y0, x1, y1)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -901,59 +785,45 @@ pub async fn query_pixel_value(
     lat: f64,
     state: State<'_, DatasetCache>,
 ) -> Result<PixelValueResult, String> {
-    let ds_pool = state.get_pool(&id).ok_or("Dataset not found")?;
-    let ds_guard = ds_pool.checkout();
-    let dataset = &ds_guard.0;
+    let pool = state.get_pool(&id).ok_or("Dataset not found")?;
+    tokio::task::spawn_blocking(move || {
+        let mut raster = pool.checkout();
+        let (pixel_x, pixel_y) = geo_to_pixel(&raster, lng, lat)?;
+        pixel_values(&mut raster, pixel_x, pixel_y)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    let (width, height) = dataset.raster_size();
-
-    let (pixel_x, pixel_y) = if georef::georef_method(dataset) == GeorefMethod::Rpc {
-        let (mut xs, mut ys) = ([lng], [lat]);
-        georef::rpc_lonlat_to_pixel(dataset, &mut xs, &mut ys)?;
-        (xs[0].floor() as i32, ys[0].floor() as i32)
-    } else {
-        geo_to_pixel(dataset, lng, lat)?
-    };
-
-    // Check if pixel is within bounds
-    if pixel_x < 0 || pixel_x >= width as i32 || pixel_y < 0 || pixel_y >= height as i32 {
+/// Values of every band at one pixel; `is_valid` false outside the raster.
+fn pixel_values(raster: &mut Raster, x: i32, y: i32) -> Result<PixelValueResult, String> {
+    let (width, height) = (raster.width() as i32, raster.height() as i32);
+    if x < 0 || x >= width || y < 0 || y >= height {
         return Ok(PixelValueResult {
-            x: pixel_x,
-            y: pixel_y,
+            x,
+            y,
             values: vec![],
             is_valid: false,
         });
     }
-
-    // Read values from all bands at this pixel
-    let band_count = dataset.raster_count();
-    let mut values = Vec::new();
-
-    for band_idx in 1..=band_count {
-        let band = dataset
-            .rasterband(band_idx)
-            .map_err(|e| format!("Failed to get band {}: {}", band_idx, e))?;
-
-        let nodata = band.no_data_value();
-
-        // Read single pixel
-        let buffer = band
-            .read_as::<f64>((pixel_x as isize, pixel_y as isize), (1, 1), (1, 1), None)
-            .map_err(|e| format!("Failed to read pixel value: {}", e))?;
-
-        let value = buffer.data()[0];
-        let is_nodata = nodata.is_some_and(|nd| (value - nd).abs() < 1e-10);
-
-        values.push(PixelBandValue {
-            band: band_idx,
+    let bands: Vec<usize> = (1..=raster.band_count()).collect();
+    let samples = raster
+        .read_f64(&bands, x as usize, y as usize, 1, 1)
+        .map_err(|e| format!("Failed to read pixel value: {}", e))?;
+    let values = bands
+        .iter()
+        .zip(samples)
+        .map(|(&band, value)| PixelBandValue {
+            band,
             value,
-            is_nodata,
-        });
-    }
-
+            is_nodata: raster
+                .band_nodata(band)
+                .is_some_and(|nd| (value - nd).abs() < 1e-10),
+        })
+        .collect();
     Ok(PixelValueResult {
-        x: pixel_x,
-        y: pixel_y,
+        x,
+        y,
         values,
         is_valid: true,
     })
@@ -982,91 +852,44 @@ pub async fn query_pixel_value_at_pixel(
     pixel_y: i32,
     state: State<'_, DatasetCache>,
 ) -> Result<PixelValueResult, String> {
-    let ds_pool = state.get_pool(&id).ok_or("Dataset not found")?;
-    let ds_guard = ds_pool.checkout();
-    let dataset = &ds_guard.0;
-
-    let (width, height) = dataset.raster_size();
-
-    // Check if pixel is within bounds
-    if pixel_x < 0 || pixel_x >= width as i32 || pixel_y < 0 || pixel_y >= height as i32 {
-        return Ok(PixelValueResult {
-            x: pixel_x,
-            y: pixel_y,
-            values: vec![],
-            is_valid: false,
-        });
-    }
-
-    // Read values from all bands at this pixel
-    let band_count = dataset.raster_count();
-    let mut values = Vec::new();
-
-    for band_idx in 1..=band_count {
-        let band = dataset
-            .rasterband(band_idx)
-            .map_err(|e| format!("Failed to get band {}: {}", band_idx, e))?;
-
-        let nodata = band.no_data_value();
-
-        // Read single pixel
-        let buffer = band
-            .read_as::<f64>((pixel_x as isize, pixel_y as isize), (1, 1), (1, 1), None)
-            .map_err(|e| format!("Failed to read pixel value: {}", e))?;
-
-        let value = buffer.data()[0];
-        let is_nodata = nodata.is_some_and(|nd| (value - nd).abs() < 1e-10);
-
-        values.push(PixelBandValue {
-            band: band_idx,
-            value,
-            is_nodata,
-        });
-    }
-
-    Ok(PixelValueResult {
-        x: pixel_x,
-        y: pixel_y,
-        values,
-        is_valid: true,
-    })
+    let pool = state.get_pool(&id).ok_or("Dataset not found")?;
+    tokio::task::spawn_blocking(move || pixel_values(&mut pool.checkout(), pixel_x, pixel_y))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn tagged_dataset(tags: Vec<gdal::raster::ColorInterpretation>) -> Dataset {
-        let driver = gdal::DriverManager::get_driver_by_name("MEM").unwrap();
-        let ds = driver
-            .create_with_band_type::<u8, _>("", 4, 4, tags.len())
-            .unwrap();
-        for (i, tag) in tags.into_iter().enumerate() {
-            ds.rasterband(i + 1)
-                .unwrap()
-                .set_color_interpretation(tag)
-                .unwrap();
-        }
-        ds
+    fn tagged_raster(name: &str, tags: &[&str]) -> Raster {
+        use crate::geo::georef::fixtures::{f64_dataset, write_and_open};
+        let mut ds = f64_dataset(4, 4, vec![1.0; 16 * tags.len()], None);
+        ds.band_metadata = tags
+            .iter()
+            .map(|t| terrio::BandMetadata {
+                color_interp: Some(t.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        write_and_open(name, &ds, None)
     }
 
     #[test]
     fn test_tagged_rgb_bands_follow_color_interpretation() {
-        use gdal::raster::ColorInterpretation::*;
         // Multispectral layout: untagged band first, then B, G, R
-        let ds = tagged_dataset(vec![Undefined, BlueBand, GreenBand, RedBand]);
-        assert_eq!(tagged_rgb_bands(&ds), Some([4, 3, 2]));
-        let ds = tagged_dataset(vec![RedBand, GreenBand, BlueBand]);
-        assert_eq!(tagged_rgb_bands(&ds), Some([1, 2, 3]));
+        let r = tagged_raster("tags-bgr", &["Undefined", "Blue", "Green", "Red"]);
+        assert_eq!(tagged_rgb_bands(&r), Some([4, 3, 2]));
+        let r = tagged_raster("tags-rgb", &["Red", "Green", "Blue"]);
+        assert_eq!(tagged_rgb_bands(&r), Some([1, 2, 3]));
     }
 
     #[test]
     fn test_tagged_rgb_bands_none_unless_all_three_tagged() {
-        use gdal::raster::ColorInterpretation::*;
-        let ds = tagged_dataset(vec![Undefined, Undefined, Undefined]);
-        assert_eq!(tagged_rgb_bands(&ds), None);
-        let ds = tagged_dataset(vec![GrayIndex, GreenBand, BlueBand]);
-        assert_eq!(tagged_rgb_bands(&ds), None);
+        let r = tagged_raster("tags-none", &["Undefined", "Undefined", "Undefined"]);
+        assert_eq!(tagged_rgb_bands(&r), None);
+        let r = tagged_raster("tags-gray", &["Gray", "Green", "Blue"]);
+        assert_eq!(tagged_rgb_bands(&r), None);
     }
 
     #[test]

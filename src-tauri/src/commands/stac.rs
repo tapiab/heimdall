@@ -22,13 +22,12 @@
 //! remote COG files. COGs are accessed via the `/vsicurl/` virtual filesystem,
 //! which enables efficient tile-based streaming without downloading entire files.
 
-use crate::gdal::dataset_cache::DatasetCache;
-use crate::gdal::georef::{self, GeorefMethod};
-use gdal::spatial_ref::{CoordTransform, SpatialRef};
-use gdal::{Dataset, Metadata};
+use crate::geo::dataset_cache::{DatasetCache, Raster};
+use crate::geo::georef::{self, GeorefMethod};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::State;
+use terrio::DataType;
 use tracing::{debug, info};
 
 use super::raster::{BandStats, RasterMetadata};
@@ -1189,138 +1188,71 @@ pub async fn open_stac_asset(
         }
     }
 
-    // Explicitly set GDAL SSL verification based on the flag.
-    let ssl_value = if unsafe_ssl { "YES" } else { "NO" };
-    gdal::config::set_config_option("GDAL_HTTP_UNSAFESSL", ssl_value)
-        .map_err(|e| format!("Failed to set GDAL SSL config: {}", e))?;
-
-    use gdal::DatasetOptions;
-    use gdal::GdalOpenFlags;
-
-    let make_options = || DatasetOptions {
-        open_flags: GdalOpenFlags::GDAL_OF_READONLY
-            | GdalOpenFlags::GDAL_OF_RASTER
-            | GdalOpenFlags::GDAL_OF_VERBOSE_ERROR,
-        ..Default::default()
-    };
-
-    // Try streaming via /vsicurl/ first (efficient for COGs on servers with Range support)
-    let (dataset_path, dataset) = if supports_range {
-        println!("[GDAL] Server supports Range requests, using /vsicurl/");
-        println!("[GDAL] Attempting to open: {}", vsicurl_path);
-        match Dataset::open_ex(&vsicurl_path, make_options()) {
-            Ok(ds) => (vsicurl_path.clone(), ds),
-            Err(e) => {
-                println!(
-                    "[GDAL] /vsicurl/ failed ({}), falling back to full download",
-                    e
-                );
-                let path = download_remote_asset(&probe_client, &http_href).await?;
-                let ds = Dataset::open_ex(&path, make_options())
-                    .map_err(|e2| format!("Cannot open downloaded file '{}': {}", path, e2))?;
-                (path, ds)
-            }
-        }
-    } else {
-        // Server does not support Range requests — download the full file
-        println!("[GDAL] Server does not support Range requests, downloading full file");
-        let path = download_remote_asset(&probe_client, &http_href).await?;
-        let ds = Dataset::open_ex(&path, make_options())
-            .map_err(|e| format!("Cannot open downloaded file '{}': {}", path, e))?;
-        (path, ds)
-    };
-
-    println!("[GDAL] Successfully opened dataset!");
-
-    let (width, height) = dataset.raster_size();
-    let bands = dataset.raster_count();
-
-    let (mut bounds, mut native_bounds, mut pixel_size, mut is_georeferenced) =
-        get_georef_info(&dataset)?;
-    let mut projection = dataset.projection();
-    let nodata = dataset.rasterband(1).ok().and_then(|b| b.no_data_value());
-    let band_stats = get_default_band_stats(&dataset);
-
-    // If the file has no internal georeferencing but we have a STAC bbox,
-    // create a VRT with proper geotransform so the tile renderer can reproject.
-    let mut final_path = dataset_path.clone();
-    if !is_georeferenced {
-        if let Some(bbox) = stac_bbox {
-            let [minx, miny, maxx, maxy] = bbox;
-            let vrt_path = create_georeferenced_vrt(
-                &dataset_path,
-                width,
-                height,
-                bands,
-                minx,
-                miny,
-                maxx,
-                maxy,
-            )?;
-            println!("[STAC] Created georeferenced VRT: {}", vrt_path);
-
-            // Re-read georef info from the VRT
-            let vrt_ds =
-                Dataset::open(&vrt_path).map_err(|e| format!("Failed to open VRT: {}", e))?;
-            let georef = get_georef_info(&vrt_ds)?;
-            bounds = georef.0;
-            native_bounds = georef.1;
-            pixel_size = georef.2;
-            is_georeferenced = georef.3;
-            projection = vrt_ds.projection();
-            final_path = vrt_path;
-        }
-    }
-
-    println!(
-        "[STAC] Metadata: {}x{}, {} bands, georef={}, proj={}",
-        width,
-        height,
-        bands,
-        is_georeferenced,
-        &projection[..projection.len().min(60)]
-    );
-    println!("[STAC] Bounds: {:?}", bounds);
-    println!(
-        "[STAC] Band stats: {:?}",
-        band_stats
-            .iter()
-            .map(|s| (s.min, s.max))
-            .collect::<Vec<_>>()
+    // Certificate checks apply to every later read of the asset (tiles too),
+    // so the setting is process-wide, as GDAL's config option was.
+    std::env::set_var(
+        "TERRIO_HTTP_UNSAFESSL",
+        if unsafe_ssl { "YES" } else { "NO" },
     );
 
-    let georef_method = if final_path != dataset_path {
-        GeorefMethod::GeoTransform
+    // Stream by range requests when the server supports them, else download.
+    let dataset_path = if supports_range {
+        http_href.clone()
     } else {
-        georef::georef_method(&dataset)
+        println!("[STAC] Server does not support Range requests, downloading full file");
+        download_remote_asset(&probe_client, &http_href).await?
+    };
+    let raster = match open_blocking(dataset_path.clone()).await {
+        Ok(raster) => raster,
+        Err(e) if supports_range => {
+            println!(
+                "[STAC] Streaming open failed ({}), falling back to full download",
+                e
+            );
+            let path = download_remote_asset(&probe_client, &http_href).await?;
+            open_blocking(path).await?
+        }
+        Err(e) => return Err(e),
     };
 
     let id = uuid::Uuid::new_v4().to_string();
+    let (raster, metadata) = tokio::task::spawn_blocking(move || {
+        let mut raster = raster;
+        let mut path = raster.path().to_string();
+        // A file with no georeferencing but a STAC bbox gets a VRT stretching it
+        // over the bbox. RPC is more accurate than that, so it wins.
+        if georef::georef_method(&raster) == GeorefMethod::None {
+            if let Some([minx, miny, maxx, maxy]) = stac_bbox {
+                let (w, h, bands) = (raster.width(), raster.height(), raster.band_count());
+                path = create_georeferenced_vrt(&path, w, h, bands, minx, miny, maxx, maxy)?;
+                println!("[STAC] Created georeferenced VRT: {}", path);
+                raster = Raster::open(&path).map_err(|e| format!("Failed to open VRT: {}", e))?;
+            }
+        }
+        let band_stats = stored_band_stats(&raster);
+        let mut metadata =
+            super::raster::raster_metadata_with_stats(&mut raster, id, path, band_stats)?;
+        metadata.suggest_overviews = false;
+        Ok::<_, String>((raster, metadata))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    let metadata = RasterMetadata {
-        id: id.clone(),
-        path: final_path.clone(),
-        width,
-        height,
-        bands,
-        bounds,
-        native_bounds,
-        projection,
-        pixel_size,
-        nodata,
-        band_stats,
-        is_georeferenced,
-        georef_method,
-        rpc_default_height: georef::rpc_default_height(&dataset),
-        suggest_overviews: false,
-        rgb_bands: super::raster::tagged_rgb_bands(&dataset),
-    };
-
-    let final_dataset = Dataset::open(&final_path)
-        .map_err(|e| format!("Failed to open dataset for cache: {}", e))?;
-    state.add(id, final_path, final_dataset);
-
+    println!(
+        "[STAC] Metadata: {}x{}, {} bands, georef={:?}, bounds={:?}",
+        metadata.width, metadata.height, metadata.bands, metadata.georef_method, metadata.bounds
+    );
+    state.add(metadata.id.clone(), raster);
     Ok(metadata)
+}
+
+/// Open a raster on a blocking thread (remote opens fetch the header).
+async fn open_blocking(path: String) -> Result<Raster, String> {
+    tokio::task::spawn_blocking(move || {
+        Raster::open(&path).map_err(|e| format!("Cannot open '{}': {}", path, e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ============================================================================
@@ -1478,172 +1410,44 @@ async fn sign_planetary_computer_url(url: &str) -> Result<String, String> {
     Ok(signed.href)
 }
 
-/// Get georeferencing info from dataset
-#[allow(clippy::type_complexity)]
-fn get_georef_info(dataset: &Dataset) -> Result<([f64; 4], [f64; 4], [f64; 2], bool), String> {
-    let (width, height) = dataset.raster_size();
-
-    // Check if georeferenced
-    let has_projection = !dataset.projection().is_empty();
-    let gt = dataset.geo_transform().ok();
-
-    let is_georeferenced = has_projection
-        && gt.is_some_and(|g| {
-            // Not an identity transform
-            !(g[0] == 0.0 && g[1] == 1.0 && g[2] == 0.0 && g[3] == 0.0 && g[5].abs() == 1.0)
-        });
-
-    if is_georeferenced {
-        let gt = gt.unwrap();
-        let native_bounds = [
-            gt[0],                         // minx
-            gt[3] + height as f64 * gt[5], // miny (gt[5] is negative)
-            gt[0] + width as f64 * gt[1],  // maxx
-            gt[3],                         // maxy
-        ];
-
-        // Transform to EPSG:4326
-        let bounds = transform_bounds_to_4326(dataset, native_bounds)?;
-        let pixel_size = [gt[1].abs(), gt[5].abs()];
-
-        Ok((bounds, native_bounds, pixel_size, true))
-    } else if georef::georef_method(dataset) == GeorefMethod::Rpc {
-        // RPC is more accurate than a VRT stretched over the STAC bbox.
-        let bounds = georef::rpc_geo_bounds(dataset)?;
-        let pixel_size = [
-            (bounds[2] - bounds[0]) / width as f64,
-            (bounds[3] - bounds[1]) / height as f64,
-        ];
-        Ok((bounds, bounds, pixel_size, true))
-    } else {
-        // Non-georeferenced
-        let pixel_bounds = [0.0, 0.0, width as f64, height as f64];
-        Ok((pixel_bounds, pixel_bounds, [1.0, 1.0], false))
-    }
-}
-
-/// Transform bounds from native CRS to EPSG:4326
-fn transform_bounds_to_4326(
-    dataset: &Dataset,
-    native_bounds: [f64; 4],
-) -> Result<[f64; 4], String> {
-    let projection = dataset.projection();
-    if projection.is_empty() {
-        return Ok(native_bounds);
-    }
-
-    let mut source_srs =
-        SpatialRef::from_wkt(&projection).map_err(|e| format!("Invalid projection: {}", e))?;
-
-    let mut target_srs =
-        SpatialRef::from_epsg(4326).map_err(|e| format!("Failed to create EPSG:4326: {}", e))?;
-
-    // Set axis mapping to traditional GIS order (lon, lat)
-    source_srs
-        .set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-    target_srs
-        .set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-
-    let transform = CoordTransform::new(&source_srs, &target_srs)
-        .map_err(|e| format!("Failed to create transform: {}", e))?;
-
-    // Transform corner points
-    let mut xs = vec![
-        native_bounds[0],
-        native_bounds[2],
-        native_bounds[0],
-        native_bounds[2],
-    ];
-    let mut ys = vec![
-        native_bounds[1],
-        native_bounds[1],
-        native_bounds[3],
-        native_bounds[3],
-    ];
-
-    transform
-        .transform_coords(&mut xs, &mut ys, &mut [])
-        .map_err(|e| format!("Failed to transform coordinates: {}", e))?;
-
-    // Find bounding box of transformed corners
-    let minx = xs.iter().cloned().fold(f64::INFINITY, f64::min);
-    let maxx = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let miny = ys.iter().cloned().fold(f64::INFINITY, f64::min);
-    let maxy = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-    Ok([minx, miny, maxx, maxy])
-}
-
-/// Get band stats for remote files
-/// Tries to read statistics from raster metadata (fast, no pixel I/O)
-/// Falls back to data-type based defaults if metadata not available
-fn get_default_band_stats(dataset: &Dataset) -> Vec<BandStats> {
-    use gdal::raster::GdalDataType;
-
-    let mut stats = Vec::new();
-
-    for i in 1..=dataset.raster_count() {
-        if let Ok(band) = dataset.rasterband(i) {
-            // Try to get statistics from metadata (STATISTICS_MINIMUM, STATISTICS_MAXIMUM)
-            // These are often embedded in COG files and don't require reading pixel data
-            let metadata_stats = get_band_metadata_stats(&band);
-
+/// Band statistics without reading pixels: stored STATISTICS_* metadata
+/// (common in COGs), else defaults for the band's data type. Remote assets
+/// would otherwise fetch blocks just to open.
+fn stored_band_stats(raster: &Raster) -> Vec<BandStats> {
+    (1..=raster.band_count())
+        .map(|band| {
+            let item = |key: &str| {
+                raster
+                    .lazy
+                    .band_metadata_item(band, key, "")
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+            };
             let (min, max, mean, std_dev) =
-                if let Some((m_min, m_max, m_mean, m_std)) = metadata_stats {
-                    (m_min, m_max, m_mean, m_std)
-                } else {
-                    // Fall back to data-type based defaults
-                    match band.band_type() {
-                        GdalDataType::UInt8 => (0.0, 255.0, 128.0, 64.0),
-                        GdalDataType::Int8 => (-128.0, 127.0, 0.0, 64.0),
-                        GdalDataType::UInt16 => (0.0, 10000.0, 3000.0, 2000.0),
-                        GdalDataType::Int16 => (-10000.0, 10000.0, 0.0, 2000.0),
-                        GdalDataType::UInt32 => (0.0, 10000.0, 3000.0, 2000.0),
-                        GdalDataType::Float32 | GdalDataType::Float64 => (0.0, 1.0, 0.3, 0.2),
+                match (item("STATISTICS_MINIMUM"), item("STATISTICS_MAXIMUM")) {
+                    (Some(min), Some(max)) => (
+                        min,
+                        max,
+                        item("STATISTICS_MEAN").unwrap_or((min + max) / 2.0),
+                        item("STATISTICS_STDDEV").unwrap_or((max - min) / 4.0),
+                    ),
+                    _ => match raster.lazy.band_data_type(band) {
+                        DataType::U8 => (0.0, 255.0, 128.0, 64.0),
+                        DataType::I8 => (-128.0, 127.0, 0.0, 64.0),
+                        DataType::I16 => (-10000.0, 10000.0, 0.0, 2000.0),
+                        DataType::F32 | DataType::F64 => (0.0, 1.0, 0.3, 0.2),
                         _ => (0.0, 10000.0, 3000.0, 2000.0),
-                    }
+                    },
                 };
-
-            stats.push(BandStats {
-                band: i,
+            BandStats {
+                band,
                 min,
                 max,
                 mean,
                 std_dev,
-                significant_bits: super::raster::significant_bits(&band),
-            });
-        }
-    }
-
-    stats
-}
-
-/// Try to extract statistics from band metadata
-/// Returns (min, max, mean, std_dev) if available
-fn get_band_metadata_stats(band: &gdal::raster::RasterBand) -> Option<(f64, f64, f64, f64)> {
-    // Try to get pre-computed statistics from metadata
-    let min: Option<f64> = band
-        .metadata_item("STATISTICS_MINIMUM", "")
-        .and_then(|s: String| s.parse::<f64>().ok());
-    let max: Option<f64> = band
-        .metadata_item("STATISTICS_MAXIMUM", "")
-        .and_then(|s: String| s.parse::<f64>().ok());
-    let mean: Option<f64> = band
-        .metadata_item("STATISTICS_MEAN", "")
-        .and_then(|s: String| s.parse::<f64>().ok());
-    let std_dev: Option<f64> = band
-        .metadata_item("STATISTICS_STDDEV", "")
-        .and_then(|s: String| s.parse::<f64>().ok());
-
-    // Only return if we have at least min and max
-    match (min, max) {
-        (Some(mi), Some(ma)) => {
-            let me = mean.unwrap_or((mi + ma) / 2.0);
-            let sd = std_dev.unwrap_or((ma - mi) / 4.0);
-            Some((mi, ma, me, sd))
-        }
-        _ => None,
-    }
+                significant_bits: super::raster::significant_bits(raster, band),
+            }
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -1653,7 +1457,6 @@ fn get_band_metadata_stats(band: &gdal::raster::RasterBand) -> Option<(f64, f64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gdal::{DatasetOptions, GdalOpenFlags};
 
     // -------------------------------------------------------------------------
     // Data structure serialization tests
@@ -2247,68 +2050,12 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    #[ignore] // Run with: cargo test test_vsicurl_real_cog -- --ignored
-    fn test_vsicurl_real_cog() {
-        let url = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/30/T/YN/2025/12/S2C_30TYN_20251220_0_L2A/B03.tif";
-        let vsicurl_path = format!("/vsicurl/{}", url);
-
-        eprintln!("Testing vsicurl with: {}", vsicurl_path);
-        eprintln!(
-            "GDAL version: {}",
-            gdal::version::version_info("VERSION_NUM")
-        );
-        eprintln!("BUILD_INFO: {}", gdal::version::version_info("BUILD_INFO"));
-        eprintln!("Registered GDAL drivers: {}", gdal::DriverManager::count());
-
-        // First try using gdalinfo command line to verify the file is accessible
-        eprintln!("Testing gdalinfo command line...");
-        let output = std::process::Command::new("gdalinfo")
-            .arg(&vsicurl_path)
-            .output();
-        match output {
-            Ok(out) => {
-                eprintln!(
-                    "gdalinfo stdout: {}",
-                    String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                eprintln!("gdalinfo stderr: {}", String::from_utf8_lossy(&out.stderr));
-                eprintln!("gdalinfo exit status: {:?}", out.status);
-            }
-            Err(e) => eprintln!("gdalinfo command failed: {}", e),
-        }
-
-        // Try with explicit open_options using GDAL's open options
-        eprintln!("Trying Dataset::open_ex with open options...");
-        let options = DatasetOptions {
-            open_flags: GdalOpenFlags::GDAL_OF_READONLY
-                | GdalOpenFlags::GDAL_OF_RASTER
-                | GdalOpenFlags::GDAL_OF_VERBOSE_ERROR,
-            allowed_drivers: None, // Let GDAL auto-detect
-            open_options: None,
-            sibling_files: None,
-        };
-
-        match Dataset::open_ex(&vsicurl_path, options) {
-            Ok(dataset) => {
-                let (w, h) = dataset.raster_size();
-                eprintln!("Success! Dataset size: {}x{}", w, h);
-                assert!(w > 0);
-                assert!(h > 0);
-            }
-            Err(e) => {
-                eprintln!("Error opening dataset: {}", e);
-                panic!("Failed to open COG via vsicurl: {}", e);
-            }
-        }
+    #[ignore] // Run with: cargo test test_remote_real_cog -- --ignored
+    fn test_remote_real_cog() {
+        let url = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/36/Q/WD/2020/7/S2A_36QWD_20200701_0_L2A/TCI.tif";
+        let r = Raster::open(&format!("/vsicurl/{}", url)).expect("open remote COG");
+        assert!(r.width() > 0 && r.height() > 0);
     }
-
-    // -------------------------------------------------------------------------
-    // Static catalog support tests
-    // -------------------------------------------------------------------------
 
     #[test]
     fn test_stac_catalog_type_enum() {
