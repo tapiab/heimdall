@@ -540,7 +540,7 @@ export function setupUI(options: SetupUIOptions): void {
         if (dialog) dialog.classList.remove('hidden');
         return;
       }
-      mapManager.setBasemap(value as 'osm' | 'satellite' | 'custom' | 'pixel' | 'none');
+      mapManager.setBasemap(value as 'osm' | 'satellite' | 'custom' | 'none');
     });
   }
 
@@ -650,13 +650,12 @@ export function setupUI(options: SetupUIOptions): void {
     if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       layerManager.fitToAllLayers();
     }
-    // B to cycle basemap (osm -> satellite -> pixel -> none -> osm)
+    // B to cycle basemap (osm -> satellite -> none -> osm)
     if (e.key === 'b' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       const current = mapManager.getBasemap();
-      let next: 'osm' | 'satellite' | 'pixel' | 'none';
+      let next: 'osm' | 'satellite' | 'none';
       if (current === 'osm') next = 'satellite';
-      else if (current === 'satellite') next = mapManager.isPixelCoordMode() ? 'pixel' : 'none';
-      else if (current === 'pixel') next = 'none';
+      else if (current === 'satellite') next = 'none';
       else next = 'osm';
       mapManager.setBasemap(next);
       if (basemapSelect) {

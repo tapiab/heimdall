@@ -34,7 +34,6 @@ Tests are located in `src/lib/__tests__/` and cover:
 - Color expression builders (categorical and graduated)
 - File path utilities and format detection
 - Distance measurement (Haversine geodesic and pixel Euclidean)
-- Pixel grid basemap (grid spacing calculation, coordinate conversion)
 - Terrain functionality (enable/disable, exaggeration)
 
 ## Rust Tests

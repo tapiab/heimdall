@@ -28,15 +28,7 @@ const DEFAULT_SATELLITE: BasemapConfig = {
   name: 'Sentinel-2 Cloudless',
 };
 
-type BasemapType =
-  | 'osm'
-  | 'satellite'
-  | 'topo'
-  | 'carto-light'
-  | 'carto-dark'
-  | 'custom'
-  | 'pixel'
-  | 'none';
+type BasemapType = 'osm' | 'satellite' | 'topo' | 'carto-light' | 'carto-dark' | 'custom' | 'none';
 
 interface PixelExtent {
   width: number;
@@ -76,7 +68,6 @@ export class MapManager {
   pixelExtent: PixelExtent | null;
   terrainEnabled: boolean;
   terrainExaggeration: number;
-  private pixelGridCanvas: HTMLCanvasElement | null;
   private _terrainErrorHandlerBound: boolean;
   private _boundTerrainErrorHandler: ((e: MapErrorEvent) => void) | null;
 
@@ -105,7 +96,6 @@ export class MapManager {
     this.pixelExtent = null;
     this.terrainEnabled = false;
     this.terrainExaggeration = 1.5;
-    this.pixelGridCanvas = null;
     this._terrainErrorHandlerBound = false;
     this._boundTerrainErrorHandler = null;
   }
@@ -416,15 +406,11 @@ export class MapManager {
       'carto-light-tiles',
       'carto-dark-tiles',
       'custom-tiles',
-      'pixel-grid',
     ];
 
     if (type === 'none') {
       this.basemapVisible = false;
       basemapLayers.forEach(layer => this.setLayerVisibility(layer, false));
-    } else if (type === 'pixel') {
-      this.basemapVisible = true;
-      basemapLayers.forEach(layer => this.setLayerVisibility(layer, layer === 'pixel-grid'));
     } else {
       this.basemapVisible = true;
       const layerMap: Record<string, string> = {
@@ -491,6 +477,7 @@ export class MapManager {
   }
 
   setPixelCoordMode(enabled: boolean, extent: PixelExtent | null = null): void {
+    const wasPixelMode = this.pixelCoordMode;
     this.pixelCoordMode = enabled;
     this.pixelExtent = extent;
 
@@ -499,212 +486,26 @@ export class MapManager {
       if (this.terrainEnabled) {
         this.disableTerrain();
       }
-      // Store the previous basemap and switch to pixel grid
-      if (this.currentBasemap !== 'pixel' && this.currentBasemap !== 'none') {
-        this.previousBasemap = this.currentBasemap;
+      // Map basemaps mean nothing in pixel coordinates: hide them, and
+      // restore the previous one when leaving pixel mode
+      if (!wasPixelMode) {
+        this.previousBasemap = this.basemapVisible ? this.currentBasemap : 'none';
       }
-      // Create and show pixel grid basemap
-      if (extent) {
-        this.createPixelGridBasemap(extent);
-        this.setBasemap('pixel');
-        // Update basemap selector UI
-        const basemapSelect = document.getElementById(
-          this.getElementId('basemap-select')
-        ) as HTMLSelectElement | null;
-        if (basemapSelect) {
-          basemapSelect.value = 'pixel';
-        }
-      }
-    } else {
-      // Remove pixel grid and restore previous basemap
-      this.removePixelGridBasemap();
-      if (this.previousBasemap && this.previousBasemap !== 'pixel') {
-        this.setBasemap(this.previousBasemap);
-        // Update basemap selector UI
-        const basemapSelect = document.getElementById(
-          this.getElementId('basemap-select')
-        ) as HTMLSelectElement | null;
-        if (basemapSelect) {
-          basemapSelect.value = this.previousBasemap;
-        }
-      }
+      this.setBasemap('none');
+      this.syncBasemapSelect('none');
+    } else if (wasPixelMode) {
+      this.setBasemap(this.previousBasemap);
+      this.syncBasemapSelect(this.previousBasemap);
     }
   }
 
-  /**
-   * Create a pixel grid basemap for non-georeferenced images
-   */
-  private createPixelGridBasemap(extent: PixelExtent): void {
-    if (!this.map) return;
-
-    const { width, height, offsetX, offsetY } = extent;
-
-    // Remove existing pixel grid if any
-    this.removePixelGridBasemap();
-
-    // Calculate bounds in pseudo-geographic coordinates
-    const bounds: [[number, number], [number, number], [number, number], [number, number]] = [
-      [-offsetX, -offsetY], // SW corner
-      [offsetX, -offsetY], // SE corner
-      [offsetX, offsetY], // NE corner
-      [-offsetX, offsetY], // NW corner
-    ];
-
-    // Create canvas for pixel grid
-    const canvas = document.createElement('canvas');
-    const gridResolution = 1024; // Canvas resolution
-    canvas.width = gridResolution;
-    canvas.height = gridResolution;
-    const ctx = canvas.getContext('2d');
-
-    if (!ctx) return;
-
-    // Transparent background - grid lines only
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // Calculate grid spacing in pixels (image pixels)
-    // We want major gridlines at nice intervals
-    const imagePixelsPerCanvasPixel = width / gridResolution;
-    const majorGridSpacing = this.calculateGridSpacing(width, height);
-    const minorGridSpacing = majorGridSpacing / 5;
-
-    // Convert image pixel spacing to canvas pixels
-    const majorSpacingCanvas = majorGridSpacing / imagePixelsPerCanvasPixel;
-    const minorSpacingCanvas = minorGridSpacing / imagePixelsPerCanvasPixel;
-
-    // Draw minor grid lines (semi-transparent white)
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x <= gridResolution; x += minorSpacingCanvas) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, gridResolution);
-      ctx.stroke();
+  private syncBasemapSelect(value: BasemapType): void {
+    const basemapSelect = document.getElementById(
+      this.getElementId('basemap-select')
+    ) as HTMLSelectElement | null;
+    if (basemapSelect) {
+      basemapSelect.value = value;
     }
-    for (let y = 0; y <= gridResolution; y += minorSpacingCanvas) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(gridResolution, y);
-      ctx.stroke();
-    }
-
-    // Draw major grid lines (more visible white)
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-    ctx.lineWidth = 2;
-    for (let x = 0; x <= gridResolution; x += majorSpacingCanvas) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, gridResolution);
-      ctx.stroke();
-    }
-    for (let y = 0; y <= gridResolution; y += majorSpacingCanvas) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(gridResolution, y);
-      ctx.stroke();
-    }
-
-    // Draw center crosshairs (origin) - bright cyan for visibility
-    const centerX = gridResolution / 2;
-    const centerY = gridResolution / 2;
-    ctx.strokeStyle = 'rgba(74, 158, 255, 0.8)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(centerX, 0);
-    ctx.lineTo(centerX, gridResolution);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, centerY);
-    ctx.lineTo(gridResolution, centerY);
-    ctx.stroke();
-
-    // Draw coordinate labels at major intervals
-    ctx.font = 'bold 14px monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-
-    // X-axis labels (at top)
-    for (let i = 0; i <= width; i += majorGridSpacing) {
-      const canvasX = (i / width) * gridResolution;
-      // Add background for readability
-      const text = i.toString();
-      const metrics = ctx.measureText(text);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-      ctx.fillRect(canvasX - metrics.width / 2 - 3, 2, metrics.width + 6, 18);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(text, canvasX, 5);
-    }
-
-    // Y-axis labels (at left)
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    for (let i = 0; i <= height; i += majorGridSpacing) {
-      const canvasY = (i / height) * gridResolution;
-      const text = i.toString();
-      const metrics = ctx.measureText(text);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-      ctx.fillRect(2, canvasY - 9, metrics.width + 6, 18);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(text, 5, canvasY);
-    }
-
-    // Store canvas reference
-    this.pixelGridCanvas = canvas;
-
-    // Add to map as image source
-    this.map.addSource('pixel-grid-source', {
-      type: 'image',
-      url: canvas.toDataURL(),
-      coordinates: bounds,
-    });
-
-    // Add layer on top of all other layers (as overlay)
-    this.map.addLayer({
-      id: 'pixel-grid',
-      type: 'raster',
-      source: 'pixel-grid-source',
-      paint: {
-        'raster-opacity': 1,
-        'raster-fade-duration': 0,
-      },
-    }); // No beforeId = add on top
-  }
-
-  /**
-   * Calculate appropriate grid spacing based on image dimensions
-   */
-  private calculateGridSpacing(width: number, height: number): number {
-    const maxDim = Math.max(width, height);
-    // Target roughly 10 major grid lines
-    const targetLines = 10;
-    const rawSpacing = maxDim / targetLines;
-
-    // Round to a nice number (1, 2, 5, 10, 20, 50, 100, 200, 500, etc.)
-    const magnitude = Math.pow(10, Math.floor(Math.log10(rawSpacing)));
-    const normalized = rawSpacing / magnitude;
-
-    let niceSpacing: number;
-    if (normalized <= 1) niceSpacing = magnitude;
-    else if (normalized <= 2) niceSpacing = 2 * magnitude;
-    else if (normalized <= 5) niceSpacing = 5 * magnitude;
-    else niceSpacing = 10 * magnitude;
-
-    return niceSpacing;
-  }
-
-  /**
-   * Remove the pixel grid basemap
-   */
-  private removePixelGridBasemap(): void {
-    if (!this.map) return;
-
-    if (this.map.getLayer('pixel-grid')) {
-      this.map.removeLayer('pixel-grid');
-    }
-    if (this.map.getSource('pixel-grid-source')) {
-      this.map.removeSource('pixel-grid-source');
-    }
-    this.pixelGridCanvas = null;
   }
 
   isPixelCoordMode(): boolean {

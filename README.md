@@ -178,7 +178,7 @@ Settings live in `~/.config/heimdall/config.json` on every platform. Basemaps ca
 | `basemaps.custom`    | User-defined basemap                       |
 | `stac.catalogs`      | Catalogs listed in the STAC browser        |
 
-Built-in basemaps: OpenStreetMap, Sentinel-2 Cloudless (10 m), Custom, Pixel Grid (for non-georeferenced images) and None.
+Built-in basemaps: OpenStreetMap, Sentinel-2 Cloudless (10 m), Custom and None. Non-georeferenced images switch the basemap to None while shown.
 
 ## Architecture
 

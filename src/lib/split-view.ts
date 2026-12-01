@@ -324,7 +324,6 @@ export class SplitView {
       <option value="carto-light">CartoDB Light</option>
       <option value="carto-dark">CartoDB Dark</option>
       <option value="custom">Custom</option>
-      <option value="pixel">Pixel Grid</option>
       <option value="none">None</option>
     `;
     basemapSelect.addEventListener('change', () => {
@@ -337,7 +336,6 @@ export class SplitView {
             | 'carto-light'
             | 'carto-dark'
             | 'custom'
-            | 'pixel'
             | 'none'
         );
       }
@@ -501,7 +499,7 @@ export class SplitView {
 
   /** Set basemap style on secondary map - delegates to MapManager */
   setSecondaryBasemap(
-    style: 'osm' | 'satellite' | 'topo' | 'carto-light' | 'carto-dark' | 'custom' | 'pixel' | 'none'
+    style: 'osm' | 'satellite' | 'topo' | 'carto-light' | 'carto-dark' | 'custom' | 'none'
   ): void {
     if (!this.secondaryMapManager) return;
     this.secondaryMapManager.setBasemap(style);
