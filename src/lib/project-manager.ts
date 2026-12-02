@@ -501,8 +501,9 @@ export class ProjectManager {
   }
 
   private deserializeBasemap(view: ViewData): void {
-    if (view.pixelCoordMode) {
-      this.mapManager.setBasemap('pixel');
+    // Projects saved before the pixel grid was removed may still name it
+    if (view.pixelCoordMode || view.basemap === 'pixel') {
+      this.mapManager.setBasemap('none');
     } else if (view.basemap) {
       this.mapManager.setBasemap(view.basemap);
       const basemapSelect = document.getElementById('basemap-select') as HTMLSelectElement | null;

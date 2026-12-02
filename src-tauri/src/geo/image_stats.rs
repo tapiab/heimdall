@@ -2,10 +2,10 @@
 //! per-line series (median, mean, sigma), which expose striping, dead or hot
 //! columns, and line-to-line noise.
 
-use gdal::raster::RasterBand;
+use crate::geo::dataset_cache::Raster;
 use serde::{Deserialize, Serialize};
 
-/// Samples read per GDAL call (rows × width)
+/// Samples read per window read (rows × width)
 const READ_BLOCK_SAMPLES: usize = 4 * 1024 * 1024;
 /// Samples kept to compute column and global medians
 const MEDIAN_SAMPLE_BUDGET: usize = 16 * 1024 * 1024;
@@ -269,21 +269,21 @@ impl StatsAccumulator {
 /// Read a whole band at full resolution, block by block, and summarize it.
 /// Samples equal to the band's nodata, or non-finite, are excluded.
 pub fn compute_image_statistics(
-    band: &RasterBand,
+    raster: &mut Raster,
     band_index: usize,
 ) -> Result<ImageStatistics, String> {
-    let (width, height) = band.size();
-    let nodata = band.no_data_value();
+    let (width, height) = (raster.width(), raster.height());
+    let nodata = raster.band_nodata(band_index);
     let mut acc = StatsAccumulator::new(width, height, nodata);
     let block_rows = (READ_BLOCK_SAMPLES / width.max(1)).max(1);
 
     let mut row = 0;
     while row < height {
         let rows = block_rows.min(height - row);
-        let buffer = band
-            .read_as::<f64>((0, row as isize), (width, rows), (width, rows), None)
+        let data = raster
+            .read_f64(&[band_index], 0, row, width, rows)
             .map_err(|e| format!("Failed to read rows {}..{}: {}", row, row + rows, e))?;
-        for (i, line) in buffer.data().chunks_exact(width).enumerate() {
+        for (i, line) in data.chunks_exact(width).enumerate() {
             acc.add_line(row + i, line);
         }
         row += rows;
@@ -294,6 +294,7 @@ pub fn compute_image_statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::georef::fixtures::mem_raster;
 
     fn stats_of(
         width: usize,
@@ -389,14 +390,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_from_gdal_band() {
-        let driver = gdal::DriverManager::get_driver_by_name("MEM").unwrap();
-        let ds = driver.create_with_band_type::<u16, _>("", 6, 3, 1).unwrap();
-        let mut band = ds.rasterband(1).unwrap();
+    fn test_compute_from_raster_band() {
         let data: Vec<u16> = (0..18).map(|i| (i % 6) as u16 * 10).collect();
-        let mut buf = gdal::raster::Buffer::new((6, 3), data);
-        band.write((0, 0), (6, 3), &mut buf).unwrap();
-        let s = compute_image_statistics(&band, 1).unwrap();
+        let mut r = mem_raster(6, 3, &[data], &[]);
+        let s = compute_image_statistics(&mut r, 1).unwrap();
         assert_eq!((s.width, s.height, s.count), (6, 3, 18));
         assert_eq!(s.columns.median[5], Some(50.0));
         assert_eq!(s.median_lines, 3);
@@ -407,14 +404,10 @@ mod tests {
     #[ignore]
     fn bench_image_statistics() {
         let (w, h) = (10_000, 10_000);
-        let driver = gdal::DriverManager::get_driver_by_name("MEM").unwrap();
-        let ds = driver.create_with_band_type::<u16, _>("", w, h, 1).unwrap();
-        let mut band = ds.rasterband(1).unwrap();
         let data: Vec<u16> = (0..w * h).map(|i| ((i * 7919) % 4096) as u16).collect();
-        let mut buf = gdal::raster::Buffer::new((w, h), data);
-        band.write((0, 0), (w, h), &mut buf).unwrap();
+        let mut r = mem_raster(w, h, &[data], &[]);
         let start = std::time::Instant::now();
-        let s = compute_image_statistics(&band, 1).unwrap();
+        let s = compute_image_statistics(&mut r, 1).unwrap();
         println!(
             "100 Mpx: {:?}, median_lines={}",
             start.elapsed(),

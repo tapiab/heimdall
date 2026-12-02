@@ -386,19 +386,11 @@ function createBasemapTestMapManager(configManager = null) {
         this.setLayerVisibility('osm-tiles', false);
         this.setLayerVisibility('satellite-tiles', false);
         this.setLayerVisibility('custom-tiles', false);
-        this.setLayerVisibility('pixel-grid', false);
-      } else if (type === 'pixel') {
-        this.basemapVisible = true;
-        this.setLayerVisibility('osm-tiles', false);
-        this.setLayerVisibility('satellite-tiles', false);
-        this.setLayerVisibility('custom-tiles', false);
-        this.setLayerVisibility('pixel-grid', true);
       } else {
         this.basemapVisible = true;
         this.setLayerVisibility('osm-tiles', type === 'osm');
         this.setLayerVisibility('satellite-tiles', type === 'satellite');
         this.setLayerVisibility('custom-tiles', type === 'custom');
-        this.setLayerVisibility('pixel-grid', false);
       }
     },
 
@@ -489,15 +481,6 @@ describe('MapManager Basemap', () => {
 
       expect(mapManager.currentBasemap).toBe('none');
       expect(mapManager.basemapVisible).toBe(false);
-    });
-
-    it('should set basemap to pixel grid', () => {
-      mockMap.getLayer.mockReturnValue({ id: 'pixel-grid' });
-
-      mapManager.setBasemap('pixel');
-
-      expect(mapManager.currentBasemap).toBe('pixel');
-      expect(mapManager.basemapVisible).toBe(true);
     });
   });
 

@@ -52,7 +52,7 @@ Heimdall is a desktop application built with Tauri, combining a Rust backend for
 │  └────────────────────────────────────────────────────────┘ │
 │                            ↓                                 │
 │  ┌────────────────────────────────────────────────────────┐ │
-│  │                    GDAL Module                          │ │
+│  │                    geo Module (terrio)                  │ │
 │  │  ┌──────────────────┐  ┌─────────────────────────────┐ │ │
 │  │  │  DatasetCache    │  │     TileExtractor           │ │ │
 │  │  │  - LRU cache     │  │  - extract_tile             │ │ │
@@ -99,10 +99,12 @@ heimdall/
 │       │   ├── raster.rs         # Raster commands (open, tile, stats)
 │       │   ├── vector.rs         # Vector commands (open, read features)
 │       │   └── georef.rs         # Georeferencing commands (transformation, output)
-│       └── gdal/
+│       └── geo/
 │           ├── mod.rs            # Module exports
-│           ├── dataset_cache.rs  # LRU cache for dataset paths
-│           └── tile_extractor.rs # Core tile extraction logic + tests
+│           ├── dataset_cache.rs  # LRU of per-layer pools of terrio rasters
+│           ├── georef.rs         # Geotransform / RPC model, RPC transformer cache
+│           ├── overview.rs       # Overview selection and .ovr building
+│           └── tile_extractor.rs # Per-tile warp (terrio RegionWarp) + tests
 │
 ├── docs/                         # Documentation
 │   └── ARCHITECTURE.md           # This file
@@ -123,7 +125,7 @@ User clicks Open → File Dialog → Selected path(s)
                                        ↓
                               invoke('open_raster', path)
                                        ↓
-                              Rust: GDAL opens dataset
+                              Rust: terrio opens raster
                                        ↓
                               Extract metadata:
                               - dimensions, bands, bounds
@@ -157,10 +159,9 @@ Rust backend:
 1. Open dataset from cached path
 2. Calculate tile bounds (Web Mercator → Geographic)
 3. Check if tile intersects dataset
-4. For georeferenced: GDAL reproject to tile
+4. For georeferenced: terrio RegionWarp into the tile (from the matching overview)
    For non-geo: Convert synthetic coords to pixels
-5. Apply stretch (min/max/gamma)
-6. Encode as PNG
+5. Return raw f32 samples (NaN = nodata); the frontend stretches and colorizes
            ↓
 Return PNG bytes to frontend
            ↓
@@ -255,18 +256,16 @@ New georeferenced layer loaded automatically
 
 #### DatasetCache (`dataset_cache.rs`)
 
-- LRU cache storing dataset file paths
-- Thread-safe access via Mutex
-- Datasets opened fresh per request (GDAL thread safety)
+- LRU of layers, each a pool of up to 8 terrio `LazyRaster` handles
+- Handles open on demand; one tile renders per handle at a time
+- Handles of a file share one RPC transformer
 
 #### TileExtractor (`tile_extractor.rs`)
 
 - `tile_to_web_mercator_bounds()` - Convert z/x/y to EPSG:3857
 - `tile_to_geo_bounds()` - Convert z/x/y to EPSG:4326
-- `extract_raw_tile()` - GDAL reproject for georeferenced data
-- `extract_raw_pixel_tile()` - Direct pixel read for non-geo
-- `apply_stretch()` - Min/max/gamma transformation
-- `encode_png()` - Image encoding
+- `extract_raw_tile()` - terrio `RegionWarp` for georeferenced data, kept per handle and re-targeted per tile
+- `extract_raw_pixel_tile()` - Direct (resampled) pixel read for non-geo
 
 #### Raster Commands (`raster.rs`)
 
@@ -324,7 +323,7 @@ The backend automatically detects catalog type by:
 
 - Stored in native CRS (e.g., UTM, geographic)
 - Transformed to EPSG:4326 for bounds
-- Tiles extracted in EPSG:3857 (Web Mercator) via GDAL warp
+- Tiles extracted in EPSG:3857 (Web Mercator) via terrio warp
 
 ### Non-Georeferenced Images
 
@@ -336,11 +335,10 @@ The backend automatically detects catalog type by:
 
 ## Performance Considerations
 
-1. **Dataset Caching** - Paths cached, datasets opened per-request
-2. **Tile Caching** - MapLibre handles tile caching automatically
-3. **Overview Selection** - GDAL automatically uses overviews when available
-4. **Decimation Reading** - RasterIO resamples to tile size
-5. **PNG Encoding** - Efficient image crate encoding
+1. **Raster pools** - Up to 8 open handles per layer, so tiles render in parallel
+2. **Tile Caching** - Raw tiles are cached on the frontend; display changes re-render from memory
+3. **Overview Selection** - Each tile warps from the overview matching its resolution
+4. **Block cache** - terrio's decoded block cache (512 MB, `TERRIO_CACHEMAX`)
 
 ## Testing
 
@@ -352,7 +350,7 @@ The backend automatically detects catalog type by:
 
 ### Rust Tests
 
-- Located in `src-tauri/src/gdal/tile_extractor.rs`
+- Located next to the code, e.g. `src-tauri/src/geo/tile_extractor.rs`
 - Test coordinate conversion, bounds intersection, stretch calculations
 - Run with: `cd src-tauri && cargo test`
 

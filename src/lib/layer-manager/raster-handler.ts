@@ -5,8 +5,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { ask } from '@tauri-apps/plugin-dialog';
-import { showToast, showError, showLoading, hideLoading } from '../notifications';
+import { showToast, showError, showLoading, hideLoading, confirmDialog } from '../notifications';
 import { setupTileProtocol } from './tile-protocol';
 import { invalidateRawTiles } from './raw-tiles';
 import { invalidateImageStatistics } from './image-stats';
@@ -65,6 +64,8 @@ export function defaultRgbBands(tagged?: [number, number, number] | null): RgbBa
 
 /** Paths whose overview prompt was declined this session (don't nag on reopen). */
 const declinedOverviewPaths = new Set<string>();
+/** Paths with an overview prompt on screen or queued (one prompt per file). */
+const pendingOverviewPaths = new Set<string>();
 
 /**
  * Margin added around an RPC footprint for the map source bounds. Picking a
@@ -515,19 +516,29 @@ export function setLayerColormap(
  */
 export async function offerOverviews(manager: LayerManagerInterface, id: string): Promise<void> {
   const layer = manager.layers.get(id) as RasterLayer | undefined;
-  if (!layer?.suggest_overviews || declinedOverviewPaths.has(layer.path)) return;
+  if (!layer?.suggest_overviews) return;
+  const { path } = layer;
+  if (declinedOverviewPaths.has(path) || pendingOverviewPaths.has(path)) return;
 
-  const fileName = layer.path.split('/').pop()?.split('\\').pop() || layer.path;
-  const accepted = await ask(
-    `${fileName} has no overviews, so it will be slow when zoomed out.\n\n` +
-      'Build them now? This writes a .ovr file next to the image and leaves the image itself unchanged.',
-    { title: 'Build Overviews', kind: 'info', okLabel: 'Build Overviews', cancelLabel: 'Not Now' }
-  );
-  if (accepted) {
-    await buildOverviews(manager, id);
-  } else {
-    declinedOverviewPaths.add(layer.path);
+  const fileName = path.split('/').pop()?.split('\\').pop() || path;
+  pendingOverviewPaths.add(path);
+  let accepted: boolean;
+  try {
+    accepted = await confirmDialog(
+      `${fileName} has no overviews, so it will be slow when zoomed out.\n\n` +
+        'Build them now? This writes a .ovr file next to the image and leaves the image itself unchanged.',
+      { title: 'Build Overviews', okLabel: 'Build Overviews', cancelLabel: 'Not Now' }
+    );
+  } finally {
+    pendingOverviewPaths.delete(path);
   }
+  if (!accepted) {
+    declinedOverviewPaths.add(path);
+    return;
+  }
+  // The layer may have been removed, or its overviews built, while queued
+  const current = manager.layers.get(id) as RasterLayer | undefined;
+  if (current?.suggest_overviews) await buildOverviews(manager, id);
 }
 
 /**

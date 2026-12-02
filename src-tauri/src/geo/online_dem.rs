@@ -2,7 +2,7 @@
 //!
 //! The DEM is published as 1°×1° Cloud-Optimized GeoTIFFs on AWS Open Data
 //! (public, no credentials). We mosaic only the tiles a scene's footprint
-//! touches into a VRT of `/vsicurl/` sources, so GDAL fetches just the DEM
+//! touches into a VRT of `/vsicurl/` sources, so terrio fetches just the DEM
 //! blocks the RPC transformer actually samples.
 //!
 //! Copernicus heights are relative to the EGM2008 geoid while RPC models expect
@@ -10,10 +10,9 @@
 //! returned so it can be added to DEM heights. N varies by well under a meter
 //! across a single scene, so one value at the footprint center is enough.
 
-use gdal::programs::raster::build_vrt;
-use gdal::spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef};
-use gdal::Dataset;
 use std::path::PathBuf;
+use terrio::crs::{SpatialRef, TransformOptions, Transformer};
+use terrio::ops::mosaic::{build_vrt, MosaicSource};
 
 const COPERNICUS_GLO30_URL: &str = "https://copernicus-dem-30m.s3.amazonaws.com";
 
@@ -86,9 +85,14 @@ pub fn copernicus_vrt_for(footprint: [f64; 4]) -> Result<String, String> {
         return Ok(vrt_path.to_string_lossy().into_owned());
     }
 
-    let tiles: Vec<Dataset> = cells
+    // Headers only: the VRT references the remote tiles, read block by block.
+    let tiles: Vec<(String, terrio::RasterDataset)> = cells
         .iter()
-        .filter_map(|&(lon, lat)| Dataset::open(tile_url(lon, lat)).ok())
+        .filter_map(|&(lon, lat)| {
+            let url = tile_url(lon, lat);
+            let header = terrio::open_raster_lazy(&url).ok()?.header();
+            Some((url, header))
+        })
         .collect();
     if tiles.is_empty() {
         return Err(
@@ -96,39 +100,48 @@ pub fn copernicus_vrt_for(footprint: [f64; 4]) -> Result<String, String> {
         );
     }
 
-    build_vrt(Some(&vrt_path), &tiles, None)
+    let sources: Vec<MosaicSource> = tiles
+        .iter()
+        .map(|(path, ds)| MosaicSource {
+            path: path.clone(),
+            ds,
+        })
+        .collect();
+    let vrt = build_vrt(&sources, &Default::default(), None)
         .map_err(|e| format!("Failed to build DEM mosaic: {}", e))?;
-    Ok(vrt_path.to_string_lossy().into_owned())
+    let vrt_str = vrt_path.to_string_lossy().into_owned();
+    vrt.write(&vrt_str)
+        .map_err(|e| format!("Failed to write DEM mosaic: {}", e))?;
+    Ok(vrt_str)
 }
 
 /// EGM2008 geoid undulation N (meters) at `lon`/`lat`: add it to a geoid
 /// (orthometric) height to get a WGS84 ellipsoidal height.
 ///
-/// Needs PROJ's EGM2008 grid; PROJ network access is enabled just for this
-/// lookup so the grid is fetched once from the PROJ CDN and cached by PROJ.
+/// Needs PROJ's EGM2008 grid; network access is enabled just for this lookup
+/// so the grid is fetched from the PROJ CDN.
 pub fn egm2008_undulation(lon: f64, lat: f64) -> Result<f64, String> {
-    let previous = unsafe { gdal_sys::OSRGetPROJEnableNetwork() };
-    unsafe { gdal_sys::OSRSetPROJEnableNetwork(1) };
+    terrio::crs::set_network_enabled(Some(true));
     let result = (|| {
-        let mut geoid = SpatialRef::from_definition("EPSG:4326+3855")
-            .map_err(|e| format!("EGM2008 CRS: {}", e))?;
-        let mut ellipsoid = SpatialRef::from_epsg(4979).map_err(|e| format!("EPSG:4979: {}", e))?;
-        geoid.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
-        ellipsoid.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
-        let transform = CoordTransform::new(&geoid, &ellipsoid)
+        let geoid =
+            SpatialRef::parse("EPSG:4326+3855").map_err(|e| format!("EGM2008 CRS: {}", e))?;
+        let ellipsoid = SpatialRef::from_epsg(4979).map_err(|e| format!("EPSG:4979: {}", e))?;
+        // Refuse the no-op ballpark fallback used when the grid is missing.
+        let options = TransformOptions {
+            allow_ballpark: Some(false),
+            ..Default::default()
+        };
+        let transform = Transformer::with_options(&geoid, &ellipsoid, &options)
             .map_err(|e| format!("Geoid transform: {}", e))?;
-        let (mut xs, mut ys, mut zs) = ([lon], [lat], [0.0]);
-        transform
-            .transform_coords(&mut xs, &mut ys, &mut zs)
-            .map_err(|e| format!("Geoid lookup failed: {}", e))?;
-        // Without the grid PROJ silently falls back to a no-op ballpark
-        // transform; an exact 0 almost certainly means that, not N = 0.
-        if !zs[0].is_finite() || zs[0] == 0.0 {
+        let (_, _, z) = transform
+            .transform_3d(lon, lat, 0.0)
+            .map_err(|e| format!("EGM2008 geoid grid unavailable: {}", e))?;
+        if !z.is_finite() {
             return Err("EGM2008 geoid grid unavailable".to_string());
         }
-        Ok(zs[0])
+        Ok(z)
     })();
-    unsafe { gdal_sys::OSRSetPROJEnableNetwork(previous) };
+    terrio::crs::set_network_enabled(None);
     result
 }
 
@@ -167,8 +180,8 @@ mod tests {
     #[ignore]
     fn test_online_copernicus_fort_worth() {
         let vrt = copernicus_vrt_for([-97.48, 32.71, -97.32, 32.93]).unwrap();
-        let ds = Dataset::open(&vrt).unwrap();
-        assert!(ds.raster_size().0 >= 3600);
+        let ds = terrio::open_raster_lazy(&vrt).unwrap();
+        assert!(ds.width() >= 3600);
 
         let n = egm2008_undulation(-97.4, 32.8).unwrap();
         assert!((n - -28.8).abs() < 0.5, "N = {}", n);

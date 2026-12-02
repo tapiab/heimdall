@@ -86,16 +86,6 @@ function simplifyErrorMessage(message: string): string {
   ) {
     return 'Unsupported file format';
   }
-  // GDAL errors - but keep detailed remote file/COG errors
-  if (
-    (message.includes('GDAL') || message.includes('gdal')) &&
-    !message.includes('remote') &&
-    !message.includes('COG') &&
-    !message.includes('vsicurl') &&
-    !message.includes('Failed to open')
-  ) {
-    return 'Unable to read geospatial file';
-  }
   // Network errors
   if (message.includes('fetch') || message.includes('network') || message.includes('timeout')) {
     return 'Network error - check your connection';
@@ -154,3 +144,85 @@ export async function withLoading<T>(
 }
 
 export type { ToastType };
+
+export interface ConfirmOptions {
+  title: string;
+  okLabel?: string;
+  cancelLabel?: string;
+}
+
+let confirmQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Ask a yes/no question in an in-app modal. Resolves true for OK, false for
+ * Cancel, Escape or a click outside. Prompts are shown one at a time, in call
+ * order. Native sheets are avoided: several at once, or one started while the
+ * file-open panel is closing, can leave macOS with a stuck, unclickable sheet.
+ */
+export function confirmDialog(message: string, options: ConfirmOptions): Promise<boolean> {
+  const result = confirmQueue.then(() => showConfirm(message, options));
+  confirmQueue = result.catch(() => undefined);
+  return result;
+}
+
+function showConfirm(message: string, options: ConfirmOptions): Promise<boolean> {
+  return new Promise(resolve => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+
+    const content = document.createElement('div');
+    content.className = 'modal-content confirm-dialog';
+
+    const title = document.createElement('h3');
+    title.textContent = options.title;
+    content.appendChild(title);
+
+    for (const paragraph of message.split('\n\n')) {
+      const p = document.createElement('p');
+      p.textContent = paragraph;
+      content.appendChild(p);
+    }
+
+    const buttons = document.createElement('div');
+    buttons.className = 'confirm-dialog-buttons';
+    const cancel = document.createElement('button');
+    cancel.className = 'modal-btn';
+    cancel.textContent = options.cancelLabel ?? 'Cancel';
+    const ok = document.createElement('button');
+    ok.className = 'modal-btn modal-btn-primary';
+    ok.textContent = options.okLabel ?? 'OK';
+    buttons.append(cancel, ok);
+    content.appendChild(buttons);
+    backdrop.appendChild(content);
+
+    const listeners = new AbortController();
+    const close = (answer: boolean): void => {
+      listeners.abort();
+      backdrop.remove();
+      resolve(answer);
+    };
+    const onKey = (event: KeyboardEvent): void => {
+      // Keep app shortcuts from firing while the prompt is up
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close(false);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        close(true);
+      }
+    };
+
+    ok.addEventListener('click', () => close(true));
+    cancel.addEventListener('click', () => close(false));
+    backdrop.addEventListener('click', event => {
+      if (event.target === backdrop) close(false);
+    });
+    document.addEventListener('keydown', onKey, { capture: true, signal: listeners.signal });
+
+    document.body.appendChild(backdrop);
+    ok.focus();
+  });
+}

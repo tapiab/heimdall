@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Fast desktop viewer for geospatial rasters, vectors and satellite imagery.</strong><br>
-  Rust + GDAL backend, MapLibre GL frontend, packaged with Tauri. A modern take on OpenEV.
+  Pure-Rust backend on terrio, MapLibre GL frontend, packaged with Tauri. A modern take on OpenEV.
 </p>
 
 <p align="center">
@@ -24,12 +24,12 @@
 
 ## Highlights
 
-- **Open anything GDAL reads.** GeoTIFF/COG, JPEG 2000, NetCDF, HDF5, VRT, plain PNG/JPEG, plus every common vector format.
+- **Open the common formats.** GeoTIFF/COG, JPEG 2000, NetCDF, HDF5, VRT, ERDAS IMG, DTED, plain PNG/JPEG/WebP, plus every common vector format.
 - **On-the-fly projection.** Rasters are reprojected per tile. Rasters with an **RPC model** (L1 satellite products, `.RPB` / `_RPC.TXT`) are projected through it, optionally against a DEM.
 - **Instant display changes.** Raw tiles are cached client-side, so stretch, gamma, colormaps and band math update without going back to the backend.
 - **Built-in analysis.** Pixel inspection, multi-band profiles, region statistics, image statistics, histograms.
 - **Cloud imagery.** Browse STAC APIs and stream COGs directly.
-- **Self-contained.** GDAL, PROJ and their data ship inside the installers.
+- **Self-contained.** No GDAL or PROJ: raster, vector and CRS support is pure Rust ([terrio](https://github.com/opengeos/terrio)), compiled into the app.
 
 ## Features
 
@@ -106,7 +106,7 @@ Download the latest build from [**Releases**](https://github.com/tapiab/heimdall
 
 ### Build from source
 
-Requires Node.js 20+, Rust and GDAL with development headers. Full per-platform steps are in [docs/BUILDING.md](docs/BUILDING.md).
+Requires Node.js 20+ and Rust; no GIS library to install. Full per-platform steps are in [docs/BUILDING.md](docs/BUILDING.md).
 
 ```bash
 git clone https://github.com/tapiab/heimdall.git
@@ -178,13 +178,13 @@ Settings live in `~/.config/heimdall/config.json` on every platform. Basemaps ca
 | `basemaps.custom`    | User-defined basemap                       |
 | `stac.catalogs`      | Catalogs listed in the STAC browser        |
 
-Built-in basemaps: OpenStreetMap, Sentinel-2 Cloudless (10 m), Custom, Pixel Grid (for non-georeferenced images) and None.
+Built-in basemaps: OpenStreetMap, Sentinel-2 Cloudless (10 m), Custom and None. Non-georeferenced images switch the basemap to None while shown.
 
 ## Architecture
 
 ```
 ┌──────────────── Tauri webview ────────────────┐      ┌──────────── Rust backend ────────────┐
-│ TypeScript UI · MapLibre GL (WebGL)           │ IPC  │ GDAL dataset pool · per-tile warp    │
+│ TypeScript UI · MapLibre GL (WebGL)           │ IPC  │ terrio raster pool · per-tile warp   │
 │ raw-tile cache → stretch / colormap / band    │◄────►│ RPC & GenImgProj transformers        │
 │ math on the client                            │      │ overviews · histograms · STAC/COG    │
 └───────────────────────────────────────────────┘      └──────────────────────────────────────┘

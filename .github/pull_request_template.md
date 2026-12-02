@@ -34,7 +34,6 @@ Please describe the tests that you ran to verify your changes:
 ### Test Configuration
 
 - **OS**:
-- **GDAL Version**:
 
 ## Screenshots (if applicable)
 

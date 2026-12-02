@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       - run: make ci-lint-rust
 
   test-js:
@@ -72,7 +72,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       - run: make ci-test-rust
 
   # ====================
@@ -99,7 +99,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
       - run: make ci-install
       - name: Sync version from git tag
         run: ./scripts/sync-version.sh
@@ -133,7 +133,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
       - run: make ci-install
       - name: Sync version from git tag
         run: ./scripts/sync-version.sh
@@ -169,12 +169,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Install GDAL
-        run: |
-          brew install gdal
-          GDAL_PREFIX=$(brew --prefix gdal)
-          echo "GDAL_HOME=$GDAL_PREFIX" >> $GITHUB_ENV
-          echo "PKG_CONFIG_PATH=$GDAL_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
       - run: make ci-install
       - name: Sync version from git tag
         run: ./scripts/sync-version.sh
@@ -207,12 +201,6 @@ jobs:
             export APPLE_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
           fi
           npm run tauri:build -- --target aarch64-apple-darwin --verbose
-      - name: Bundle GDAL into app
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
-        run: |
-          TARGET=src-tauri/target/aarch64-apple-darwin/release/bundle
-          ./scripts/bundle-macos-dylibs.sh "$TARGET/macos/Heimdall.app" "$TARGET/dmg/"*.dmg
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain $RUNNER_TEMP/app-signing.keychain-db 2>/dev/null || true
@@ -242,12 +230,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Install GDAL
-        run: |
-          brew install gdal
-          GDAL_PREFIX=$(brew --prefix gdal)
-          echo "GDAL_HOME=$GDAL_PREFIX" >> $GITHUB_ENV
-          echo "PKG_CONFIG_PATH=$GDAL_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
       - run: make ci-install
       - name: Sync version from git tag
         run: ./scripts/sync-version.sh
@@ -280,12 +262,6 @@ jobs:
             export APPLE_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
           fi
           npm run tauri:build -- --target x86_64-apple-darwin --verbose
-      - name: Bundle GDAL into app
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
-        run: |
-          TARGET=src-tauri/target/x86_64-apple-darwin/release/bundle
-          ./scripts/bundle-macos-dylibs.sh "$TARGET/macos/Heimdall.app" "$TARGET/dmg/"*.dmg
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain $RUNNER_TEMP/app-signing.keychain-db 2>/dev/null || true
@@ -319,54 +295,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Install GDAL (GISInternals SDK)
-        shell: pwsh
-        run: |
-          # Download GDAL SDK from GISInternals with retry
-          $sdkUrl = "https://download.gisinternals.com/sdk/downloads/release-1930-x64-dev.zip"
-          $sdkZip = "$env:TEMP\gdal-sdk.zip"
-          $sdkDir = "C:\gdal-sdk"
-
-          $maxRetries = 3
-          $retryCount = 0
-          $success = $false
-
-          while (-not $success -and $retryCount -lt $maxRetries) {
-            try {
-              Write-Host "Downloading GDAL SDK (attempt $($retryCount + 1))..."
-              $ProgressPreference = 'SilentlyContinue'
-              Invoke-WebRequest -Uri $sdkUrl -OutFile $sdkZip -UseBasicParsing -TimeoutSec 300
-              $success = $true
-            } catch {
-              $retryCount++
-              Write-Host "Download failed: $_"
-              if ($retryCount -lt $maxRetries) {
-                Write-Host "Retrying in 10 seconds..."
-                Start-Sleep -Seconds 10
-              }
-            }
-          }
-
-          if (-not $success) {
-            throw "Failed to download GDAL SDK after $maxRetries attempts"
-          }
-
-          Write-Host "Extracting GDAL SDK..."
-          Expand-Archive -Path $sdkZip -DestinationPath $sdkDir -Force
-
-          # Find the release directory
-          $releaseDir = Get-ChildItem -Path $sdkDir -Directory -Filter "release-*" | Select-Object -First 1
-
-          Write-Host "GDAL SDK installed at: $($releaseDir.FullName)"
-
-          # Set environment variables
-          echo "GDAL_HOME=$($releaseDir.FullName)" >> $env:GITHUB_ENV
-          echo "GDAL_LIB_DIR=$($releaseDir.FullName)\lib" >> $env:GITHUB_ENV
-          echo "GDAL_INCLUDE_DIR=$($releaseDir.FullName)\include" >> $env:GITHUB_ENV
-          echo "GDAL_VERSION=3.9.0" >> $env:GITHUB_ENV
-          echo "$($releaseDir.FullName)\bin" >> $env:GITHUB_PATH
-          echo "GDAL_DATA=$($releaseDir.FullName)\bin\gdal-data" >> $env:GITHUB_ENV
-          echo "PROJ_LIB=$($releaseDir.FullName)\bin\proj9\share" >> $env:GITHUB_ENV
       - name: Install dependencies
         run: npm ci
       - name: Sync version (Windows numeric format)

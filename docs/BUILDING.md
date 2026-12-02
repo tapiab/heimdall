@@ -7,34 +7,19 @@ This guide covers building Heimdall from source on various platforms.
 - **Rust** (1.70+): https://rustup.rs/
 - **Node.js** (20+): https://nodejs.org/
 
-> **Note**: GDAL and all native dependencies are bundled in the pre-built packages. The dependencies below are only needed when building from source.
+> **Note**: Heimdall has no GIS library to install: raster, vector and CRS support come from [terrio](https://github.com/opengeos/terrio), a pure-Rust crate built with the app. The dependencies below are what Tauri itself needs.
 
 ## Platform-Specific Dependencies
 
 ### macOS
 
-```bash
-brew install gdal
-```
-
-If the build fails with `'cpl_atomic_ops.h' file not found`, `pkg-config` can't locate the GDAL headers. Set the pkg-config path:
-
-```bash
-export PKG_CONFIG_PATH="$(brew --prefix gdal)/lib/pkgconfig:$PKG_CONFIG_PATH"
-```
-
-Add this to your `~/.zshrc` to make it persistent. Verify with:
-
-```bash
-pkg-config --cflags gdal
-```
+Xcode Command Line Tools (`xcode-select --install`). Nothing else.
 
 ### Ubuntu/Debian
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-    libgdal-dev \
     libgtk-3-dev \
     libwebkit2gtk-4.1-dev \
     libayatana-appindicator3-dev \
@@ -46,21 +31,14 @@ sudo apt-get install -y \
 ### Arch Linux
 
 ```bash
-sudo pacman -S gdal gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg patchelf xdg-utils
+sudo pacman -S gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg patchelf xdg-utils
 ```
 
 > **Note**: Building AppImage on Arch Linux requires Docker due to `linuxdeploy` compatibility issues. Use `make docker-build-linux` instead.
 
 ### Windows
 
-Install GDAL via [GISInternals](https://www.gisinternals.com/release.php) or [OSGeo4W](https://trac.osgeo.org/osgeo4w/).
-
-Set environment variables:
-
-```powershell
-$env:GDAL_HOME = "C:\path\to\gdal"
-$env:GDAL_LIB_DIR = "C:\path\to\gdal\lib"
-```
+Visual Studio Build Tools with the "Desktop development with C++" workload, and the WebView2 runtime (preinstalled on Windows 11).
 
 ## Building
 
@@ -139,13 +117,13 @@ The project includes GitHub Actions (`.github/workflows/ci.yml`) for automated m
 
 ## Troubleshooting
 
-### GDAL not found
+### HTTPS reads fail on an older x86-64 CPU
 
-Ensure GDAL is installed and `pkg-config` can find it:
+terrio's default TLS backend needs AVX2/ADX/BMI2. Heimdall enables terrio's `ring-fallback` feature, which needs a C compiler at build time (clang or MSVC) and covers older CPUs.
 
-```bash
-pkg-config --modversion gdal
-```
+### Corporate proxy or private certificate authority
+
+terrio does not read the system keychain. Point it at a PEM bundle with `TERRIO_HTTP_CAINFO=/path/to/ca.pem`.
 
 ### WebKit errors on Linux
 
@@ -153,4 +131,4 @@ If you see `EGL_BAD_PARAMETER` errors, the application sets `WEBKIT_DISABLE_DMAB
 
 ### Windows build issues
 
-Ensure all GDAL environment variables are set correctly and the GDAL DLLs are in your PATH.
+Ensure the MSVC C++ build tools are installed: terrio's TLS fallback compiles C code.

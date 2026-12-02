@@ -13,38 +13,32 @@ export const VECTOR_EXTENSIONS = [
   'mif',
 ];
 
-/** Supported raster file extensions (GDAL supported) */
+/** Raster file extensions terrio reads */
 export const RASTER_EXTENSIONS = [
   'tif',
   'tiff',
   'geotiff',
   'img',
   'vrt',
-  'ntf',
-  'nitf',
   'dt0',
   'dt1',
   'dt2',
   'hgt',
   'ers',
-  'ecw',
   'jp2',
   'j2k',
-  'sid',
   'png',
   'jpg',
   'jpeg',
-  'gif',
-  'bmp',
+  'webp',
   'hdr',
   'bil',
+  'flt',
   'bsq',
   'bip',
   'grd',
   'asc',
-  'dem',
   'nc',
-  'hdf',
   'h5',
 ];
 

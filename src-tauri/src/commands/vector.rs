@@ -1,9 +1,8 @@
-use chrono::{Datelike, Timelike};
-use gdal::spatial_ref::{CoordTransform, SpatialRef};
-use gdal::vector::LayerAccess;
-use gdal::Dataset;
+use crate::geo::tile_extractor::lonlat_bbox;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use terrio::crs::SpatialRef;
+use terrio::{GeoJsonOptions, VectorWriteOptions};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VectorMetadata {
@@ -28,205 +27,95 @@ pub struct VectorLayerData {
     pub geojson: Value,
 }
 
-/// Open a vector file and return GeoJSON
+/// Open a vector file and return its first layer as GeoJSON (EPSG:4326).
 #[tauri::command]
 pub async fn open_vector(path: String) -> Result<VectorLayerData, String> {
-    let dataset = Dataset::open(&path).map_err(|e| format!("Failed to open vector: {}", e))?;
+    tokio::task::spawn_blocking(move || read_vector(path))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
+fn read_vector(path: String) -> Result<VectorLayerData, String> {
+    let dataset = terrio::open_vector(&path, &Default::default())
+        .map_err(|e| format!("Failed to open vector: {}", e))?;
     let layer = dataset
-        .layer(0)
-        .map_err(|e| format!("Failed to get layer: {}", e))?;
+        .layers
+        .into_iter()
+        .next()
+        .ok_or("Failed to get layer: the file has no layers")?;
 
-    let layer_name = layer.name();
-    let feature_count = layer.feature_count() as usize;
-
-    // Get geometry type
-    let geom_type = match layer.defn().geom_fields().next() {
-        Some(field) => format!("{:?}", field.field_type()),
-        None => "Unknown".to_string(),
-    };
-
-    // Get field info
-    let fields: Vec<FieldInfo> = layer
-        .defn()
+    let fields = layer
+        .schema
         .fields()
+        .iter()
         .map(|f| FieldInfo {
-            name: f.name(),
-            field_type: format!("{:?}", f.field_type()),
+            name: f.name.clone(),
+            field_type: format!("{:?}", f.field_type),
         })
         .collect();
 
-    // Get bounds and transform to EPSG:4326 if needed
-    let extent = layer
-        .get_extent()
-        .map_err(|e| format!("Failed to get extent: {}", e))?;
+    let bounds = match terrio::vector::layer_extent(&layer) {
+        Some((min_x, min_y, max_x, max_y)) => {
+            let corners = [
+                (min_x, min_y),
+                (max_x, min_y),
+                (min_x, max_y),
+                (max_x, max_y),
+            ];
+            lonlat_bbox(&SpatialRef::from_layer(&layer), &corners)?
+        }
+        None => [0.0; 4],
+    };
 
-    let native_bounds = [extent.MinX, extent.MinY, extent.MaxX, extent.MaxY];
-    let bounds = transform_vector_bounds(&layer, native_bounds)?;
-
-    // Convert features to GeoJSON
-    let geojson = convert_to_geojson(&dataset, 0)?;
-
-    let id = uuid::Uuid::new_v4().to_string();
+    // RFC 7946 GeoJSON is in WGS84 lon/lat, so the writer reprojects the layer.
+    let options = VectorWriteOptions {
+        geojson: GeoJsonOptions {
+            rfc7946: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bytes =
+        terrio::memory::write_vector_bytes(std::slice::from_ref(&layer), "layer.geojson", &options)
+            .map_err(|e| format!("Failed to convert to GeoJSON: {}", e))?;
+    let geojson: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid GeoJSON: {}", e))?;
 
     let metadata = VectorMetadata {
-        id: id.clone(),
+        id: uuid::Uuid::new_v4().to_string(),
         path,
-        name: layer_name,
-        feature_count,
-        geometry_type: geom_type,
+        name: layer.name.clone(),
+        feature_count: layer.features.len(),
+        geometry_type: terrio::vector::geometry_type_name(&layer),
         bounds,
         fields,
     };
-
     Ok(VectorLayerData { metadata, geojson })
 }
 
-/// Transform bounds from layer CRS to EPSG:4326
-fn transform_vector_bounds(
-    layer: &gdal::vector::Layer,
-    native_bounds: [f64; 4],
-) -> Result<[f64; 4], String> {
-    let spatial_ref = match layer.spatial_ref() {
-        Some(srs) => srs,
-        None => return Ok(native_bounds), // Assume already geographic
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if spatial_ref.is_geographic() {
-        return Ok(native_bounds);
-    }
-
-    let mut target_srs =
-        SpatialRef::from_epsg(4326).map_err(|e| format!("Failed to create EPSG:4326: {}", e))?;
-    target_srs
-        .set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-
-    let transform = CoordTransform::new(&spatial_ref, &target_srs)
-        .map_err(|e| format!("Failed to create transform: {}", e))?;
-
-    let mut xs = vec![
-        native_bounds[0],
-        native_bounds[2],
-        native_bounds[0],
-        native_bounds[2],
-    ];
-    let mut ys = vec![
-        native_bounds[1],
-        native_bounds[1],
-        native_bounds[3],
-        native_bounds[3],
-    ];
-
-    transform
-        .transform_coords(&mut xs, &mut ys, &mut [])
-        .map_err(|e| format!("Failed to transform: {}", e))?;
-
-    let min_lon = xs.iter().cloned().fold(f64::INFINITY, f64::min);
-    let max_lon = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let min_lat = ys.iter().cloned().fold(f64::INFINITY, f64::min);
-    let max_lat = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-    Ok([min_lon, min_lat, max_lon, max_lat])
-}
-
-/// Convert OGR layer to GeoJSON FeatureCollection
-fn convert_to_geojson(dataset: &Dataset, layer_idx: usize) -> Result<Value, String> {
-    let mut layer = dataset
-        .layer(layer_idx)
-        .map_err(|e| format!("Failed to get layer: {}", e))?;
-
-    // Get spatial reference for reprojection
-    let source_srs = layer.spatial_ref();
-    let needs_transform = source_srs
-        .as_ref()
-        .map(|srs| !srs.is_geographic())
-        .unwrap_or(false);
-
-    let transform = if needs_transform {
-        let source = source_srs.as_ref().unwrap();
-        let mut target = SpatialRef::from_epsg(4326)
-            .map_err(|e| format!("Failed to create EPSG:4326: {}", e))?;
-        target
-            .set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-        Some(
-            CoordTransform::new(source, &target)
-                .map_err(|e| format!("Failed to create transform: {}", e))?,
+    #[test]
+    fn test_geojson_roundtrip_in_wgs84() {
+        let dir = std::env::temp_dir().join("heimdall-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("points-{}.geojson", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"type":"FeatureCollection","features":[
+              {"type":"Feature","properties":{"name":"a","n":1},"geometry":{"type":"Point","coordinates":[10,45]}},
+              {"type":"Feature","properties":{"name":"b","n":2},"geometry":{"type":"Point","coordinates":[11,46]}}]}"#,
         )
-    } else {
-        None
-    };
-
-    // Collect field names before iterating (to avoid borrow conflicts)
-    let field_names: Vec<String> = layer.defn().fields().map(|f| f.name()).collect();
-
-    let mut features = Vec::new();
-
-    for feature in layer.features() {
-        let mut properties = json!({});
-
-        // Get all field values
-        for (idx, field_name) in field_names.iter().enumerate() {
-            let value = match feature.field(idx) {
-                Ok(Some(gdal::vector::FieldValue::IntegerValue(v))) => json!(v),
-                Ok(Some(gdal::vector::FieldValue::Integer64Value(v))) => json!(v),
-                Ok(Some(gdal::vector::FieldValue::RealValue(v))) => json!(v),
-                Ok(Some(gdal::vector::FieldValue::StringValue(v))) => json!(v),
-                Ok(Some(gdal::vector::FieldValue::DateValue(d))) => {
-                    json!(format!("{}-{:02}-{:02}", d.year(), d.month(), d.day()))
-                }
-                Ok(Some(gdal::vector::FieldValue::DateTimeValue(dt))) => {
-                    json!(format!(
-                        "{}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                        dt.year(),
-                        dt.month(),
-                        dt.day(),
-                        dt.hour(),
-                        dt.minute(),
-                        dt.second()
-                    ))
-                }
-                _ => Value::Null,
-            };
-            properties[field_name.clone()] = value;
-        }
-
-        // Get geometry and convert to GeoJSON
-        if let Some(geom) = feature.geometry() {
-            let mut geom_clone = geom.clone();
-
-            // Transform to EPSG:4326 if needed
-            if let Some(ref t) = transform {
-                geom_clone
-                    .transform_inplace(t)
-                    .map_err(|e| format!("Failed to transform geometry: {}", e))?;
-            }
-
-            let geom_json = geometry_to_geojson(&geom_clone)?;
-
-            features.push(json!({
-                "type": "Feature",
-                "properties": properties,
-                "geometry": geom_json
-            }));
-        }
-    }
-
-    Ok(json!({
-        "type": "FeatureCollection",
-        "features": features
-    }))
-}
-
-/// Convert GDAL geometry to GeoJSON geometry object
-fn geometry_to_geojson(geom: &gdal::vector::Geometry) -> Result<Value, String> {
-    // Use GDAL's built-in JSON export - much more reliable
-    match geom.json() {
-        Ok(json_str) => serde_json::from_str(&json_str)
-            .map_err(|e| format!("Failed to parse geometry JSON: {}", e)),
-        Err(e) => {
-            // Fallback: return null geometry
-            tracing::warn!(error = %e, "Failed to convert geometry to JSON");
-            Ok(Value::Null)
-        }
+        .unwrap();
+        let data = read_vector(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(data.metadata.feature_count, 2);
+        assert_eq!(data.metadata.bounds, [10.0, 45.0, 11.0, 46.0]);
+        assert!(data.metadata.fields.iter().any(|f| f.name == "name"));
+        let features = data.geojson["features"].as_array().unwrap();
+        assert_eq!(features.len(), 2);
+        assert_eq!(features[1]["properties"]["name"], "b");
+        assert_eq!(features[0]["geometry"]["coordinates"][0], 10.0);
     }
 }

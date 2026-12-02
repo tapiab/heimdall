@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **GDAL removed.** Raster, vector and CRS support now comes from [terrio](https://github.com/opengeos/terrio), compiled into the app: no GDAL or PROJ to install, bundle or keep in sync with the Rust bindings
+- Dropped formats terrio does not read: NITF, ECW, MrSID, GIF, BMP, HDF4 and USGS DEM. Added WebP and EHdr `.flt`
+- Polynomial 2/3 and TPS georeferencing now resample with terrio's GDAL-compatible GCP warp; output grids can differ slightly from earlier versions
+- Removed the Pixel Grid basemap: non-georeferenced images now show on a plain background (basemap None), and the previous basemap comes back when they are closed
 - Pinned GDAL dependency to specific commit for reproducible builds
 - Improved documentation for unsafe Send/Sync implementations
 - Replaced debug print statements with proper tracing macros

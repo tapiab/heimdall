@@ -30,16 +30,10 @@ License: MIT OR Apache-2.0
 Copyright (c) 2017-2024 Tauri Programme within The Commons Conservancy
 
 --------------------------------------------------------------------------------
-GDAL (Geospatial Data Abstraction Library)
-https://gdal.org/
-License: MIT/X11
-Copyright (c) 1998-2024 Frank Warmerdam, Even Rouault, and others
-
---------------------------------------------------------------------------------
-GDAL Rust Bindings
-https://github.com/georust/gdal
+terrio
+https://github.com/opengeos/terrio
 License: MIT
-Copyright (c) 2015-2024 GeoRust Project Developers
+Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 
 --------------------------------------------------------------------------------
 Serde
