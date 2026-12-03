@@ -31,6 +31,11 @@
 - **Cloud imagery.** Browse STAC APIs and stream COGs directly.
 - **Self-contained.** No GDAL or PROJ: raster, vector and CRS support is pure Rust ([terrio](https://github.com/opengeos/terrio)), compiled into the app.
 
+<p align="center">
+  <img src="docs/screenshot-terrain.png" alt="Sentinel-2 RGB composite draped over 3D terrain in Heimdall" width="820"><br>
+  <em>Sentinel-2 true-color image draped over 3D terrain (1.5× exaggeration).</em>
+</p>
+
 ## Features
 
 <details open>
