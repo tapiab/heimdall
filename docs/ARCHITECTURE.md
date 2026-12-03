@@ -4,65 +4,55 @@
 
 Heimdall is a desktop application built with Tauri, combining a Rust backend for high-performance geospatial operations with a JavaScript frontend for the user interface.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Frontend (JavaScript)                     │
-│                                                              │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │              MapLibre GL JS (WebGL)                    │ │
-│  │  ┌──────────────────────────────────────────────────┐  │ │
-│  │  │  Basemap Layer (OSM/Satellite)                   │  │ │
-│  │  ├──────────────────────────────────────────────────┤  │ │
-│  │  │  Raster Layers (Custom tile protocol)            │  │ │
-│  │  │  - Grayscale with stretch                        │  │ │
-│  │  │  - RGB composite                                 │  │ │
-│  │  │  - Cross-layer RGB                               │  │ │
-│  │  ├──────────────────────────────────────────────────┤  │ │
-│  │  │  Vector Layers (GeoJSON source)                  │  │ │
-│  │  │  - Fill, Line, Circle layers                     │  │ │
-│  │  │  - Categorical/graduated styling                 │  │ │
-│  │  └──────────────────────────────────────────────────┘  │ │
-│  └────────────────────────────────────────────────────────┘ │
-│                                                              │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
-│  │ LayerManager│  │ MapManager  │  │    UI Components    │  │
-│  │ - layers    │  │ - map       │  │ - Layer panel       │  │
-│  │ - protocols │  │ - basemap   │  │ - Dynamic controls  │  │
-│  │ - tiles     │  │ - coords    │  │ - Keyboard handler  │  │
-│  └─────────────┘  └─────────────┘  └─────────────────────┘  │
-│                                                              │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │ ConfigManager - User settings persistence (basemaps)   │ │
-│  └─────────────────────────────────────────────────────────┘ │
-│                                                              │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │ Tools: GeoreferenceTool, MeasureTool, AnnotationTool...│ │
-│  └─────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────┘
-                        ↕ IPC (Tauri Commands)
-┌─────────────────────────────────────────────────────────────┐
-│                      Backend (Rust)                          │
-│                                                              │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │                   Tauri Commands                        │ │
-│  │  Raster: open_raster, get_tile, get_tile_stretched,   │ │
-│  │    get_rgb_tile, get_cross_layer_rgb_tile,            │ │
-│  │    get_pixel_tile, get_raster_stats, close_dataset    │ │
-│  │  Vector: open_vector (returns GeoJSON)                │ │
-│  └────────────────────────────────────────────────────────┘ │
-│                            ↓                                 │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │                    geo Module (terrio)                  │ │
-│  │  ┌──────────────────┐  ┌─────────────────────────────┐ │ │
-│  │  │  DatasetCache    │  │     TileExtractor           │ │ │
-│  │  │  - LRU cache     │  │  - extract_tile             │ │ │
-│  │  │  - path storage  │  │  - extract_rgb_tile         │ │ │
-│  │  │  - thread-safe   │  │  - extract_pixel_tile       │ │ │
-│  │  └──────────────────┘  │  - coordinate transforms    │ │ │
-│  │                        │  - PNG encoding             │ │ │
-│  │                        └─────────────────────────────┘ │ │
-│  └────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+  subgraph FE["Frontend · TypeScript in the Tauri webview"]
+    direction TB
+    MAPM["MapManager<br/>map, basemaps, terrain, coordinates"]
+    subgraph LM["LayerManager"]
+      PROTO["raster-* tile protocols<br/>tile queue"]
+      RAW["Raw-tile cache<br/>stretch, gamma, colormaps"]
+      COMP["Compositions<br/>RGB, cross-layer RGB, band math"]
+      VEC["Vector layers<br/>GeoJSON source, styling"]
+    end
+    TOOLS["Tools<br/>measure, profile, stats, inspect,<br/>annotate, georeference, export"]
+    PROJ["ProjectManager, ConfigManager,<br/>STAC browser, split view"]
+    MAPM --- LM
+    PROTO --> RAW --> COMP
+  end
+
+  subgraph BE["Backend · Rust"]
+    direction TB
+    subgraph CMD["Tauri commands"]
+      CR["raster.rs<br/>open/reload, get_raw_tile, stats,<br/>histogram, pixel queries, overviews"]
+      CV["vector.rs<br/>open_vector → GeoJSON"]
+      CS["stac.rs<br/>catalogs, search, open_stac_asset"]
+      CG["georef.rs<br/>GCP transform, apply"]
+      CA["app.rs<br/>version, config"]
+    end
+    subgraph GEO["geo module"]
+      DC["dataset_cache<br/>per-layer pools of LazyRaster"]
+      TE["tile_extractor<br/>RegionWarp per tile, nodata mask"]
+      GR["georef<br/>geotransform / RPC, DEM heights"]
+      OV["overview<br/>level choice, .ovr build"]
+      AN["analysis, image_stats"]
+      OD["online_dem<br/>Copernicus DEM VRT, EGM2008"]
+    end
+    CR --> DC & TE & OV & AN
+    CS --> DC
+    TE --> DC & GR
+    GR --> OD
+  end
+
+  TERRIO[["terrio<br/>pure-Rust raster, vector, CRS I/O"]]
+  DATA[("Local files, HTTP / S3 COGs,<br/>STAC APIs")]
+
+  PROTO <-->|"invoke get_raw_tile"| CR
+  TOOLS & PROJ <-->|"invoke"| CMD
+  VEC <-->|"invoke open_vector"| CV
+  GEO --> TERRIO
+  CV & CG --> TERRIO
+  TERRIO --> DATA
 ```
 
 ## Directory Structure

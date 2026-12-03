@@ -187,12 +187,24 @@ Built-in basemaps: OpenStreetMap, Sentinel-2 Cloudless (10 m), Custom and None. 
 
 ## Architecture
 
-```
-┌──────────────── Tauri webview ────────────────┐      ┌──────────── Rust backend ────────────┐
-│ TypeScript UI · MapLibre GL (WebGL)           │ IPC  │ terrio raster pool · per-tile warp   │
-│ raw-tile cache → stretch / colormap / band    │◄────►│ RPC & GenImgProj transformers        │
-│ math on the client                            │      │ overviews · histograms · STAC/COG    │
-└───────────────────────────────────────────────┘      └──────────────────────────────────────┘
+```mermaid
+flowchart LR
+  subgraph UI["Tauri webview · TypeScript"]
+    MAP["MapLibre GL · WebGL"]
+    CACHE["Raw-tile cache<br/>stretch, colormap, band math"]
+    MAP <--> CACHE
+  end
+  subgraph BE["Rust backend · terrio"]
+    POOL["Raster pool"]
+    WARP["Per-tile warp<br/>geotransform or RPC + DEM"]
+    EXTRA["Overviews, histograms,<br/>vectors, STAC / COG"]
+    POOL --> WARP
+  end
+  FILES[("Local files<br/>remote COGs")]
+  CACHE <-->|"IPC: raw tiles"| WARP
+  UI <-->|"IPC: metadata, stats"| EXTRA
+  POOL --> FILES
+  EXTRA --> FILES
 ```
 
 Details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
