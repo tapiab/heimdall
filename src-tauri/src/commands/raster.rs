@@ -6,6 +6,7 @@ use crate::geo::georef::{self, GeorefMethod};
 use crate::geo::image_stats::{self, ImageStatistics, Percentiles};
 use crate::geo::tile_extractor::{
     extract_raw_pixel_tile, extract_raw_tile, lonlat_bbox, native_corners, TileRequest,
+    TileResampling,
 };
 use crate::geo::{online_dem, overview};
 use serde::{Deserialize, Serialize};
@@ -458,7 +459,8 @@ pub async fn build_overviews(
 /// The body is little-endian `f32`, band-sequential, 256×256 per band, with
 /// `NaN` for nodata and pixels outside the raster. An empty body means the
 /// tile misses the raster. `pixel` selects the synthetic pixel coordinates used
-/// for non-georeferenced images.
+/// for non-georeferenced images. `resampling` picks the kernel (default
+/// Lanczos3).
 #[tauri::command]
 pub async fn get_raw_tile(
     id: String,
@@ -467,6 +469,7 @@ pub async fn get_raw_tile(
     z: u8,
     bands: Vec<i32>,
     pixel: bool,
+    resampling: Option<TileResampling>,
     state: State<'_, DatasetCache>,
 ) -> Result<Response, String> {
     if bands.is_empty() {
@@ -487,6 +490,7 @@ pub async fn get_raw_tile(
             y,
             z,
             tile_size: 256,
+            resampling: resampling.unwrap_or_default(),
         };
         let samples = if pixel {
             extract_raw_pixel_tile(&mut guard, &request, &bands)?
@@ -552,6 +556,7 @@ pub async fn get_histogram(
                 &[band],
                 (0.0, 0.0, width as f64, height as f64),
                 (read_width, read_height),
+                terrio::ops::Resampling::Nearest,
             )
             .map_err(|e| format!("Failed to read band data: {}", e))?;
 

@@ -632,6 +632,44 @@ describe('LayerManager', () => {
     });
   });
 
+  describe('resampling', () => {
+    beforeEach(() => {
+      layerManager.layers.set('img', { id: 'img', type: 'raster' });
+      layerManager.refreshLayerTiles = vi.fn();
+      layerManager.mapManager.map.getLayer.mockReturnValue({});
+      layerManager.mapManager.map.setPaintProperty.mockClear();
+    });
+
+    it('defaults to Lanczos3 and reloads tiles only when the kernel changes', () => {
+      layerManager.setLayerAdjust('img', { brightness: 0.1 });
+      expect(layerManager.layers.get('img').adjust.resampling).toBe('lanczos');
+      expect(layerManager.refreshLayerTiles).not.toHaveBeenCalled();
+
+      layerManager.setLayerAdjust('img', { resampling: 'cubic' });
+      expect(layerManager.refreshLayerTiles).toHaveBeenCalledWith('img');
+      expect(layerManager.mapManager.map.setPaintProperty).toHaveBeenLastCalledWith(
+        'raster-layer-img',
+        'raster-resampling',
+        'linear'
+      );
+    });
+
+    it('samples nearest on the GPU only for the nearest kernel', () => {
+      layerManager.setLayerAdjust('img', { resampling: 'nearest' });
+      expect(layerManager.mapManager.map.setPaintProperty).toHaveBeenLastCalledWith(
+        'raster-layer-img',
+        'raster-resampling',
+        'nearest'
+      );
+    });
+
+    it("maps a legacy project's 'linear' to the default kernel", () => {
+      layerManager.setLayerAdjust('img', { resampling: 'linear' });
+      expect(layerManager.layers.get('img').adjust.resampling).toBe('lanczos');
+      expect(layerManager.refreshLayerTiles).not.toHaveBeenCalled();
+    });
+  });
+
   describe('overviews', () => {
     beforeEach(() => {
       layerManager.layers.set('big', {

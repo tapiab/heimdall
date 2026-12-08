@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Lanczos3, cubic and bilinear resampling per raster layer, with Lanczos3 as the default (Nearest keeps square pixels)
 - SECURITY.md with vulnerability reporting policy
 - NOTICE file for third-party attributions (Apache 2.0 compliance)
 - GitHub issue templates (bug reports, feature requests)

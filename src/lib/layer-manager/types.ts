@@ -68,7 +68,25 @@ export interface BandStats {
  */
 export type StretchPreset = 'minmax' | 'p1' | 'p2' | 'bits' | 'custom';
 
-/** Map-side display adjustments, applied by MapLibre on the GPU */
+/** Kernel the backend resamples tile samples with (Lanczos = Lanczos3) */
+export type ResamplingKernel = 'nearest' | 'bilinear' | 'cubic' | 'lanczos';
+
+export const DEFAULT_RESAMPLING: ResamplingKernel = 'lanczos';
+
+/**
+ * A saved or selected resampling value as a kernel. Projects saved before
+ * kernels existed store 'linear', which maps to the default.
+ */
+export function toResamplingKernel(value: unknown): ResamplingKernel {
+  return value === 'nearest' || value === 'bilinear' || value === 'cubic' || value === 'lanczos'
+    ? value
+    : DEFAULT_RESAMPLING;
+}
+
+/**
+ * Display adjustments. Brightness, contrast and saturation are applied by
+ * MapLibre on the GPU; resampling picks the backend warp kernel.
+ */
 export interface RasterAdjust {
   /** -1..1, 0 = unchanged */
   brightness: number;
@@ -76,7 +94,7 @@ export interface RasterAdjust {
   contrast: number;
   /** -1..1, 0 = unchanged */
   saturation: number;
-  resampling: 'linear' | 'nearest';
+  resampling: ResamplingKernel;
 }
 
 /** Grayscale display of a band math expression instead of one band */

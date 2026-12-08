@@ -186,6 +186,7 @@ describe('fetchRawTile', () => {
       z: 3,
       bands: [2],
       pixel: false,
+      resampling: 'lanczos',
     });
   });
 
@@ -200,6 +201,26 @@ describe('fetchRawTile', () => {
     await fetchRawTile({ datasetId: 'ds', bands: [2], pixel: false }, coord, signal);
     await fetchRawTile({ datasetId: 'ds', bands: [1], pixel: true }, coord, signal);
     expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it('keys the cache by resampling kernel and sends it to the backend', async () => {
+    await fetchRawTile({ datasetId: 'ds', bands: [1], pixel: false }, coord, signal);
+    await fetchRawTile(
+      { datasetId: 'ds', bands: [1], pixel: false, resampling: 'lanczos' },
+      coord,
+      signal
+    );
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await fetchRawTile(
+      { datasetId: 'ds', bands: [1], pixel: false, resampling: 'nearest' },
+      coord,
+      signal
+    );
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith(
+      'get_raw_tile',
+      expect.objectContaining({ resampling: 'nearest' })
+    );
   });
 
   it('caches tiles outside the raster as empty bands', async () => {

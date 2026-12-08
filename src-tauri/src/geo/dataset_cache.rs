@@ -131,13 +131,14 @@ impl Raster {
     }
 
     /// Samples of `bands` in the full-resolution window `(x, y, width, height)`
-    /// resampled to `size`, band-major. Reads a matching overview when there is
+    /// resampled to `size` with `resampling`, band-major. Reads a matching overview when there is
     /// one, like GDAL's `RasterIO` with a smaller buffer.
     pub fn read_resampled_f64(
         &mut self,
         bands: &[usize],
         window: (f64, f64, f64, f64),
         size: (usize, usize),
+        resampling: terrio::ops::Resampling,
     ) -> Result<Vec<f64>, String> {
         let ds = self
             .lazy
@@ -145,7 +146,7 @@ impl Raster {
                 bands: bands.to_vec(),
                 window: Some(window),
                 size,
-                resampling: terrio::ops::Resampling::Nearest,
+                resampling,
                 overview: terrio::ops::overview::OverviewSelection::Auto,
             })
             .map_err(|e| e.to_string())?;

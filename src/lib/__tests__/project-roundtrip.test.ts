@@ -102,7 +102,7 @@ function createLayerManager(missing: string[] = []) {
     },
     setLayerAdjust: (id, patch) => {
       const layer = raster(id);
-      layer.adjust = { brightness: 0, contrast: 0, saturation: 0, resampling: 'linear', ...patch };
+      layer.adjust = { brightness: 0, contrast: 0, saturation: 0, resampling: 'lanczos', ...patch };
     },
     setLayerEqualize: async (id, enabled) => {
       raster(id).equalize = enabled;

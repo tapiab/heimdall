@@ -10,12 +10,36 @@ use terrio::ops::warp::RegionWarp;
 use terrio::ops::Resampling;
 use terrio::{DataType, Window, WindowOptions};
 
+/// Kernel used to resample tile samples, chosen per layer by the frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TileResampling {
+    Nearest,
+    Bilinear,
+    Cubic,
+    /// Lanczos windowed sinc, a = 3 (6×6 kernel): sharpest, with slight ringing.
+    #[default]
+    Lanczos,
+}
+
+impl From<TileResampling> for Resampling {
+    fn from(kernel: TileResampling) -> Self {
+        match kernel {
+            TileResampling::Nearest => Resampling::Nearest,
+            TileResampling::Bilinear => Resampling::Bilinear,
+            TileResampling::Cubic => Resampling::Cubic,
+            TileResampling::Lanczos => Resampling::Lanczos,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TileRequest {
     pub x: i32,
     pub y: i32,
     pub z: u8,
     pub tile_size: usize,
+    pub resampling: TileResampling,
 }
 
 /// Convert Web Mercator tile coordinates to EPSG:3857 bounds (meters)
@@ -149,6 +173,7 @@ pub struct WarpKey {
     /// RPC transformer the warp holds (it changes with the elevation settings).
     rpc: usize,
     max_error_bits: u64,
+    resampling: TileResampling,
 }
 
 /// Warped samples of one tile: one plane per band, and whether each tile pixel
@@ -173,7 +198,7 @@ fn warp_bands(
 /// A source pixel is invalid only when every band equals its nodata (unified
 /// nodata), so a single zero channel on dark imagery stays valid. A band
 /// without nodata takes 0 as padding, unless the raster has a mask, which then
-/// decides. Invalid pixels are left out of the bilinear kernel, so edges get
+/// decides. Invalid pixels are left out of the resampling kernel, so edges get
 /// no dark fringe.
 fn warp_bands_with_error(
     raster: &mut Raster,
@@ -205,6 +230,7 @@ fn warp_bands_with_error(
         bands: bands.to_vec(),
         rpc: rpc.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize),
         max_error_bits: max_error.to_bits(),
+        resampling: request.resampling,
     };
     let tile_gt = tile_geo_transform(request);
     if !raster.warps.contains_key(&key) {
@@ -221,7 +247,7 @@ fn warp_bands_with_error(
                 &epsg(4326)?,
                 &web_mercator,
                 tile_gt,
-                Resampling::Bilinear,
+                request.resampling.into(),
                 max_error,
                 DataType::F64,
                 src_nodata,
@@ -241,7 +267,7 @@ fn warp_bands_with_error(
                     &raster_crs(raster),
                     &web_mercator,
                     tile_gt,
-                    Resampling::Bilinear,
+                    request.resampling.into(),
                     max_error,
                     DataType::F64,
                     src_nodata,
@@ -575,6 +601,7 @@ pub fn extract_raw_pixel_tile(
                 win.src_height as f64,
             ),
             (win.dst_width, win.dst_height),
+            request.resampling.into(),
         )
         .map_err(|e| format!("Failed to read bands {:?}: {}", bands, e))?;
     let plane_len = win.dst_width * win.dst_height;
@@ -730,6 +757,7 @@ mod tests {
             y: 20,
             z: 5,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         let copy = req;
         assert_eq!(copy.x, 10);
@@ -776,6 +804,7 @@ mod tests {
             y: ((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / PI) / 2.0 * n).floor() as i32,
             z,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         }
     }
 
@@ -951,6 +980,60 @@ mod tests {
     }
 
     #[test]
+    fn test_lanczos_tile_keeps_flat_data_and_transparent_padding() {
+        // Lanczos3 (the default) must also leave padding out of its 6x6 kernel.
+        let mut r = in_memory(half_padded_utm(&[100.0], None));
+        let request = TileRequest {
+            resampling: TileResampling::default(),
+            ..padding_edge_tile()
+        };
+        assert_eq!(request.resampling, TileResampling::Lanczos);
+        let samples = extract_raw_tile(&mut r, &request, &[1])
+            .unwrap()
+            .expect("tile overlaps the raster");
+        assert!(samples.iter().any(|v| v.is_nan()), "padding should be NaN");
+        assert!(samples.iter().any(|v| !v.is_nan()), "data should remain");
+        assert!(
+            samples
+                .iter()
+                .all(|&v| v.is_nan() || (v - 100.0).abs() < 1e-3),
+            "edge pixels blended with padding"
+        );
+    }
+
+    #[test]
+    fn test_resampling_kernels_differ_and_keep_separate_warps() {
+        // A column ramp: each kernel gives its own values and is cached under
+        // its own warp.
+        let mut r = in_memory(utm_dataset(column_index(1000, 1000), None));
+        let base = padding_edge_tile();
+        let tile = |r: &mut Raster, resampling| {
+            extract_raw_tile(r, &TileRequest { resampling, ..base }, &[1])
+                .unwrap()
+                .expect("tile overlaps the raster")
+        };
+        let nearest = tile(&mut r, TileResampling::Nearest);
+        let lanczos = tile(&mut r, TileResampling::Lanczos);
+        assert_eq!(r.warps.len(), 2);
+        assert!(nearest
+            .iter()
+            .filter(|v| !v.is_nan())
+            .all(|v| v.fract() == 0.0));
+        assert!(
+            lanczos.iter().any(|v| !v.is_nan() && v.fract() != 0.0),
+            "Lanczos interpolates between columns"
+        );
+    }
+
+    #[test]
+    fn test_tile_resampling_deserializes_lowercase() {
+        let k: TileResampling = serde_json::from_str("\"lanczos\"").unwrap();
+        assert_eq!(k, TileResampling::Lanczos);
+        let k: TileResampling = serde_json::from_str("\"cubic\"").unwrap();
+        assert_eq!(Resampling::from(k), Resampling::Cubic);
+    }
+
+    #[test]
     fn test_raw_rgb_tile_masks_all_zero_pixels_only() {
         // RGB ortho with nodata=0 on every band: the heuristic keeps single zero
         // channels (dark water), but pixels that are 0 on all bands are padding.
@@ -1007,6 +1090,7 @@ mod tests {
             y: 0,
             z: 0,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         let samples = extract_raw_pixel_tile(&mut r, &req, &[1, 2])
             .unwrap()
@@ -1033,6 +1117,7 @@ mod tests {
             y: 0,
             z: 4,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         assert!(extract_raw_pixel_tile(&mut r, &req, &[1])
             .unwrap()
@@ -1058,22 +1143,37 @@ mod tests {
         let b = get_dataset_geo_bounds(&r).unwrap();
         println!("bounds: {:?} method={:?}", b, georef::georef_method(&r));
         let (lon, lat) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        for z in [8u8, 11, 13, 15, 17] {
-            let req = tile_at(lon, lat, z);
-            let t = std::time::Instant::now();
-            let tile = extract_raw_tile(&mut r, &req, &[1, 2, 3]).unwrap();
-            let first = t.elapsed();
-            let t = std::time::Instant::now();
-            let _ = extract_raw_tile(&mut r, &tile_at(lon + 0.0001, lat, z), &[1, 2, 3]).unwrap();
-            let again = t.elapsed();
-            let nan = tile
-                .as_ref()
-                .map_or(0, |s| s.iter().filter(|v| v.is_nan()).count());
-            let len = tile.as_ref().map_or(0, Vec::len);
-            println!(
-                "z{}: first {:?}, cached {:?}, NaN {}/{}",
-                z, first, again, nan, len
-            );
+        let bands: Vec<i32> = (1..=r.band_count().min(3) as i32).collect();
+        for resampling in [
+            TileResampling::Nearest,
+            TileResampling::Bilinear,
+            TileResampling::Cubic,
+            TileResampling::Lanczos,
+        ] {
+            for z in [8u8, 11, 13, 15, 17] {
+                let req = TileRequest {
+                    resampling,
+                    ..tile_at(lon, lat, z)
+                };
+                let t = std::time::Instant::now();
+                let tile = extract_raw_tile(&mut r, &req, &bands).unwrap();
+                let first = t.elapsed();
+                let next = TileRequest {
+                    resampling,
+                    ..tile_at(lon + 0.0001, lat, z)
+                };
+                let t = std::time::Instant::now();
+                let _ = extract_raw_tile(&mut r, &next, &bands).unwrap();
+                let again = t.elapsed();
+                let nan = tile
+                    .as_ref()
+                    .map_or(0, |s| s.iter().filter(|v| v.is_nan()).count());
+                let len = tile.as_ref().map_or(0, Vec::len);
+                println!(
+                    "{:?} z{}: first {:?}, cached {:?}, NaN {}/{}",
+                    resampling, z, first, again, nan, len
+                );
+            }
         }
     }
 }

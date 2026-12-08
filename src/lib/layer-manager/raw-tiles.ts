@@ -11,7 +11,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { scheduleTile } from './tile-queue';
 import { getColormapLut, type ColormapName } from './colormaps';
-import type { StretchSettings } from './types';
+import { DEFAULT_RESAMPLING, type ResamplingKernel, type StretchSettings } from './types';
 
 /** Tile edge in pixels, fixed by the backend */
 export const TILE_SIZE = 256;
@@ -30,6 +30,8 @@ export interface RawTileSource {
   bands: number[];
   /** Read through synthetic pixel coordinates (non-georeferenced image) */
   pixel: boolean;
+  /** Backend resampling kernel (default Lanczos3) */
+  resampling?: ResamplingKernel;
 }
 
 interface TileCoord {
@@ -45,7 +47,8 @@ let cachedBytes = 0;
 const inflight = new Map<string, Promise<Float32Array[] | null>>();
 
 function cacheKey(source: RawTileSource, { z, x, y }: TileCoord): string {
-  return `${source.datasetId}|${source.pixel ? 'p' : 'g'}|${source.bands.join(',')}|${z}/${x}/${y}`;
+  const kernel = source.resampling ?? DEFAULT_RESAMPLING;
+  return `${source.datasetId}|${source.pixel ? 'p' : 'g'}|${kernel}|${source.bands.join(',')}|${z}/${x}/${y}`;
 }
 
 function entryBytes(planes: Float32Array[] | null): number {
@@ -116,6 +119,7 @@ export async function fetchRawTile(
         z: coord.z,
         bands: source.bands,
         pixel: source.pixel,
+        resampling: source.resampling ?? DEFAULT_RESAMPLING,
       })
         .then(buffer => {
           const parsed = parseRawTile(buffer, source.bands.length);

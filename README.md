@@ -45,7 +45,8 @@
 - Grayscale with stretch presets (2–98 %, 1–99 %, min/max, full bit range), gamma and histogram equalization
 - 19 colormaps (viridis, magma, turbo, RdBu, terrain, hot, ice, …)
 - RGB composites from one file or across several layers, grey-world white balance
-- Brightness, contrast, saturation and nearest/linear interpolation, applied on the GPU
+- Brightness, contrast and saturation, applied on the GPU
+- Per-layer resampling: Lanczos3 (default), cubic, bilinear or nearest
 - Split view to compare two layers side by side
 - 3D terrain with adjustable exaggeration
 - Non-georeferenced images shown in pixel coordinates with a grid overlay

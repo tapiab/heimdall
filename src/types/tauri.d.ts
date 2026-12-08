@@ -151,7 +151,8 @@ export interface TauriCommands {
     y: number,
     z: number,
     bands: number[],
-    pixel: boolean
+    pixel: boolean,
+    resampling?: 'nearest' | 'bilinear' | 'cubic' | 'lanczos'
   ): Promise<ArrayBuffer>;
   get_raster_stats(id: string, band: number): Promise<BandStats>;
   get_histogram(id: string, band: number, num_bins?: number): Promise<HistogramData>;
