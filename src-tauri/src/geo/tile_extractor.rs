@@ -33,6 +33,37 @@ impl From<TileResampling> for Resampling {
     }
 }
 
+/// Largest shrink factor, after picking an overview, at which cubic and
+/// Lanczos are used. The warp widens a kernel by the shrink factor, so
+/// Lanczos3 reads (6k)² source pixels per output pixel: on a large raster
+/// without overviews, zoomed-out tiles took seconds (12 s vs 1 s bilinear at
+/// k ≈ 16). Beyond this, the detail they keep is below the tile resolution
+/// anyway, and bilinear's widened kernel is enough to avoid aliasing.
+const MAX_SHARP_KERNEL_SHRINK: f64 = 2.0;
+
+impl TileResampling {
+    /// The kernel to warp with when the source is shrunk by `shrink` (source
+    /// pixels per output pixel, after overview selection).
+    fn for_shrink(self, shrink: Option<f64>) -> Self {
+        match self {
+            Self::Cubic | Self::Lanczos if shrink.is_some_and(|k| k > MAX_SHARP_KERNEL_SHRINK) => {
+                Self::Bilinear
+            }
+            kernel => kernel,
+        }
+    }
+}
+
+/// Source pixels per output pixel left after reading overview `level`
+/// instead of full resolution.
+fn residual_shrink(raster: &Raster, factor: Option<f64>, level: Option<usize>) -> Option<f64> {
+    let factor = factor?;
+    let level_factor = level
+        .and_then(|l| raster.lazy.overviews().get(l).copied())
+        .map_or(1.0, |(w, _)| raster.width() as f64 / w as f64);
+    Some(factor / level_factor)
+}
+
 #[derive(Clone, Copy)]
 pub struct TileRequest {
     pub x: i32,
@@ -207,8 +238,11 @@ fn warp_bands_with_error(
     max_error: f64,
 ) -> Result<Option<WarpedTile>, String> {
     let method = georef::georef_method(raster);
-    let level = tile_downsample_factor(raster, request)
-        .and_then(|factor| overview::pick_overview_level(raster, factor));
+    let factor = tile_downsample_factor(raster, request);
+    let level = factor.and_then(|factor| overview::pick_overview_level(raster, factor));
+    let resampling = request
+        .resampling
+        .for_shrink(residual_shrink(raster, factor, level));
     let rpc = match method {
         GeorefMethod::Rpc => Some(georef::rpc_transformer(raster)?),
         GeorefMethod::GeoTransform => None,
@@ -230,7 +264,7 @@ fn warp_bands_with_error(
         bands: bands.to_vec(),
         rpc: rpc.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize),
         max_error_bits: max_error.to_bits(),
-        resampling: request.resampling,
+        resampling,
     };
     let tile_gt = tile_geo_transform(request);
     if !raster.warps.contains_key(&key) {
@@ -247,7 +281,7 @@ fn warp_bands_with_error(
                 &epsg(4326)?,
                 &web_mercator,
                 tile_gt,
-                request.resampling.into(),
+                resampling.into(),
                 max_error,
                 DataType::F64,
                 src_nodata,
@@ -267,7 +301,7 @@ fn warp_bands_with_error(
                     &raster_crs(raster),
                     &web_mercator,
                     tile_gt,
-                    request.resampling.into(),
+                    resampling.into(),
                     max_error,
                     DataType::F64,
                     src_nodata,
@@ -591,6 +625,12 @@ pub fn extract_raw_pixel_tile(
     let mut out = vec![f32::NAN; pixels * bands.len()];
 
     let band_indexes: Vec<usize> = bands.iter().map(|&b| b as usize).collect();
+    let factor = (win.src_width as f64 / win.dst_width.max(1) as f64)
+        .max(win.src_height as f64 / win.dst_height.max(1) as f64);
+    let level = overview::pick_overview_level(raster, factor);
+    let resampling = request
+        .resampling
+        .for_shrink(residual_shrink(raster, Some(factor), level));
     let data = raster
         .read_resampled_f64(
             &band_indexes,
@@ -601,7 +641,7 @@ pub fn extract_raw_pixel_tile(
                 win.src_height as f64,
             ),
             (win.dst_width, win.dst_height),
-            request.resampling.into(),
+            resampling.into(),
         )
         .map_err(|e| format!("Failed to read bands {:?}: {}", bands, e))?;
     let plane_len = win.dst_width * win.dst_height;
@@ -1026,6 +1066,36 @@ mod tests {
     }
 
     #[test]
+    fn test_sharp_kernels_fall_back_to_bilinear_when_shrinking() {
+        use TileResampling::*;
+        assert_eq!(Lanczos.for_shrink(None), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(0.5)), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(2.0)), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(16.0)), Bilinear);
+        assert_eq!(Cubic.for_shrink(Some(3.0)), Bilinear);
+        assert_eq!(Nearest.for_shrink(Some(16.0)), Nearest);
+    }
+
+    #[test]
+    fn test_zoomed_out_lanczos_tile_uses_bilinear_warp() {
+        // 1000 px at 100 m seen at z8 (~600 m/px): shrink ~6 with no overview.
+        let mut r = in_memory(utm_dataset(column_index(1000, 1000), None));
+        let to_lonlat = Transformer::new(
+            &SpatialRef::from_epsg(32632).unwrap(),
+            &SpatialRef::from_epsg(4326).unwrap(),
+        )
+        .unwrap();
+        let (lon, lat) = to_lonlat.transform(578800.0, 4983600.0).unwrap();
+        let request = TileRequest {
+            resampling: TileResampling::Lanczos,
+            ..tile_at(lon, lat, 8)
+        };
+        extract_raw_tile(&mut r, &request, &[1]).unwrap();
+        let kernels: Vec<_> = r.warps.keys().map(|k| k.resampling).collect();
+        assert_eq!(kernels, vec![TileResampling::Bilinear]);
+    }
+
+    #[test]
     fn test_tile_resampling_deserializes_lowercase() {
         let k: TileResampling = serde_json::from_str("\"lanczos\"").unwrap();
         assert_eq!(k, TileResampling::Lanczos);
@@ -1122,6 +1192,38 @@ mod tests {
         assert!(extract_raw_pixel_tile(&mut r, &req, &[1])
             .unwrap()
             .is_none());
+    }
+
+    /// Pixel-space timings per kernel: `HEIMDALL_SMOKE_FILE=... cargo test --release
+    /// smoke_pixel_kernels -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn smoke_pixel_kernels() {
+        let path = std::env::var("HEIMDALL_SMOKE_FILE").expect("HEIMDALL_SMOKE_FILE");
+        let mut r = Raster::open(&path).unwrap();
+        let bands: Vec<i32> = (1..=r.band_count().min(3) as i32).collect();
+        for resampling in [
+            TileResampling::Nearest,
+            TileResampling::Bilinear,
+            TileResampling::Cubic,
+            TileResampling::Lanczos,
+        ] {
+            for z in [2u8, 4, 6, 8, 10] {
+                let req = TileRequest {
+                    resampling,
+                    ..tile_at(0.001, 0.001, z)
+                };
+                let t = std::time::Instant::now();
+                let tile = extract_raw_pixel_tile(&mut r, &req, &bands).unwrap();
+                println!(
+                    "pixel {:?} z{}: {:?} some={}",
+                    resampling,
+                    z,
+                    t.elapsed(),
+                    tile.is_some()
+                );
+            }
+        }
     }
 
     /// Smoke test on a real file: `HEIMDALL_SMOKE_FILE=/path/x.tif cargo test --release
