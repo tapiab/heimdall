@@ -21,9 +21,12 @@ import {
   histogramMean,
 } from './stretch-presets';
 import { compileBandMath, sampleBandMathStretch } from './band-math';
+import { addDerivedLayer } from './composition-handler';
+import { defaultSensorDisplay, layerBands } from './bands';
 import {
   DEFAULT_RESAMPLING,
   toResamplingKernel,
+  type BandInfo,
   type BandMathSettings,
   type LayerManagerInterface,
   type RasterLayer,
@@ -32,6 +35,7 @@ import {
   type RasterAdjust,
   type RgbBands,
   type RpcElevation,
+  type SourceGroup,
   type StretchPreset,
 } from './types';
 
@@ -54,8 +58,26 @@ interface RasterMetadata {
   georef_method?: 'geotransform' | 'rpc' | 'none';
   rpc_default_height?: number | null;
   suggest_overviews?: boolean;
-  /** 1-indexed bands tagged Red/Green/Blue, when the file tags all three */
+  /** 1-indexed true colour bands: tagged Red/Green/Blue, else by wavelength */
   rgb_bands?: [number, number, number] | null;
+  band_info?: BandInfo[];
+  /** A VRT's bands grouped by source file, when it stacks 2+ files */
+  sources?: SourceGroup[];
+}
+
+/**
+ * Display mode of a newly opened raster: RGB for true colour bands, and for
+ * 3+ untagged bands of one file (most likely RGB). A stack of several sensors
+ * has no single RGB: grayscale.
+ */
+export function defaultDisplayMode(metadata: {
+  bands: number;
+  rgb_bands?: [number, number, number] | null;
+  sources?: SourceGroup[];
+}): DisplayMode {
+  if (metadata.rgb_bands) return 'rgb';
+  if ((metadata.sources?.length ?? 0) >= 2) return 'grayscale';
+  return metadata.bands >= 3 ? 'rgb' : 'grayscale';
 }
 
 /** RGB bands for a new layer: the color-tagged ones, else the first three. */
@@ -90,6 +112,15 @@ function padBounds(
   ];
 }
 
+/** Options for opening a raster file */
+export interface AddRasterOptions {
+  /**
+   * For a VRT stacking several sensors: hide the stack and add one layer per
+   * sensor (default true; projects restore their own sensor layers).
+   */
+  splitSources?: boolean;
+}
+
 /**
  * Add a raster layer from a file path
  * @param manager - The LayerManager instance
@@ -98,7 +129,8 @@ function padBounds(
  */
 export async function addRasterLayer(
   manager: LayerManagerInterface,
-  filePath: string
+  filePath: string,
+  options: AddRasterOptions = {}
 ): Promise<RasterMetadata> {
   const fileName = filePath.split('/').pop()?.split('\\').pop() || 'Unknown';
   showLoading(`Loading ${fileName}...`);
@@ -119,7 +151,7 @@ export async function addRasterLayer(
       opacity: 1.0,
       type: 'raster',
       // Display mode: 'grayscale', 'rgb', or 'crossLayerRgb'
-      displayMode: metadata.bands >= 3 ? 'rgb' : 'grayscale',
+      displayMode: defaultDisplayMode(metadata),
       // Min/max until the default preset's histogram arrives
       stretchPreset: 'minmax',
       // Grayscale settings
@@ -240,7 +272,13 @@ export async function addRasterLayer(
       ]);
     }
 
-    showToast(`Loaded ${fileName}`, 'success', 2000);
+    const sensors = metadata.sources?.length ?? 0;
+    if (sensors >= 2 && options.splitSources !== false) {
+      splitBySensor(manager, metadata.id);
+      showToast(`Loaded ${fileName}: ${sensors} sensors`, 'success', 2500);
+    } else {
+      showToast(`Loaded ${fileName}`, 'success', 2000);
+    }
     // Not awaited: tiles render with min/max meanwhile, then redraw from cache
     void applyStretchPreset(manager, metadata.id, DEFAULT_STRETCH_PRESET);
     if (metadata.georef_method === 'rpc') {
@@ -259,6 +297,81 @@ export async function addRasterLayer(
   } finally {
     hideLoading();
   }
+}
+
+/**
+ * Add a layer showing one sensor of a multi-sensor stack: its bands only,
+ * over its own footprint, reading the stack's dataset (no copy). It lives as
+ * long as the stack layer.
+ * @returns The new layer ID, or null if the stack has no such sensor
+ */
+export function createSensorLayer(
+  manager: LayerManagerInterface,
+  stackId: string,
+  sensorIndex: number
+): string | null {
+  const stack = manager.layers.get(stackId) as RasterLayer | undefined;
+  const source = stack?.type === 'raster' ? stack.sources?.[sensorIndex] : undefined;
+  if (!stack || !source || stack.sourceLayerId) return null;
+
+  const id = `sensor-${sensorIndex}-${Date.now()}`;
+  const display = defaultSensorDisplay(stack, source);
+  const stats = (band: number) => stack.band_stats[band - 1] ?? { min: 0, max: 255 };
+  const stretchOf = (band: number) => ({ min: stats(band).min, max: stats(band).max, gamma: 1 });
+  const layer: RasterLayer = {
+    ...stack,
+    id,
+    displayName: source.name,
+    sourceLayerId: stackId,
+    isSensorLayer: true,
+    sensorIndex,
+    bandSubset: [...source.bands],
+    bounds: source.bounds,
+    visible: true,
+    opacity: 1,
+    displayMode: display.displayMode,
+    band: display.band,
+    colormap: display.colormap,
+    stretch: stretchOf(display.band),
+    stretchPreset: 'minmax',
+    equalize: false,
+    bandMath: null,
+    bandDisplay: {},
+    rgbBands: display.rgbBands,
+    rgbStretch: {
+      r: stretchOf(display.rgbBands.r),
+      g: stretchOf(display.rgbBands.g),
+      b: stretchOf(display.rgbBands.b),
+    },
+    adjust: stack.adjust ? { ...stack.adjust } : undefined,
+    // Overviews are built on the stack's files
+    suggest_overviews: false,
+  };
+  setupTileProtocol(manager, `raster-${id}`, id, layer);
+  addDerivedLayer(manager, layer);
+  void applyStretchPreset(manager, id, DEFAULT_STRETCH_PRESET);
+  return id;
+}
+
+/**
+ * Show a multi-sensor stack as one layer per sensor: the stack is hidden and
+ * each sensor gets a layer, finest resolution on top.
+ * @returns IDs of the sensor layers
+ */
+export function splitBySensor(manager: LayerManagerInterface, stackId: string): string[] {
+  const stack = manager.layers.get(stackId) as RasterLayer | undefined;
+  const sources = stack?.type === 'raster' ? (stack.sources ?? []) : [];
+  if (!stack || sources.length < 2) return [];
+  if (stack.visible) {
+    stack.visible = false;
+    manager.mapManager.setLayerVisibility(`raster-layer-${stackId}`, false);
+  }
+  const coarseFirst = sources
+    .map((source, index) => ({ source, index }))
+    .sort((a, b) => b.source.pixel_size - a.source.pixel_size);
+  return coarseFirst
+    .map(({ index }) => createSensorLayer(manager, stackId, index))
+    .filter((id): id is string => id !== null);
 }
 
 /**
@@ -319,7 +432,7 @@ export async function applyStretchPreset(
   try {
     // Band math has its own stretch (sampled from the expression)
     const doGray = scope !== 'rgb' && !layer.isComposition && !layer.bandMath;
-    const doRgb = scope !== 'grayscale' && layer.bands >= 3;
+    const doRgb = scope !== 'grayscale' && layerBands(layer).length >= 3;
     const grayBand = layer.band;
     const rgbBands = { ...layer.rgbBands };
     const [gray, r, g, b] = await Promise.all([
@@ -879,18 +992,34 @@ export function setLayerBand(manager: LayerManagerInterface, id: string, band: n
   const layer = manager.layers.get(id) as RasterLayer | undefined;
   if (!layer) return;
 
+  if (band === layer.band) return;
+  // Remember this band's display; a band shown before gets its own back
+  const memory = (layer.bandDisplay ??= {});
+  memory[layer.band] = {
+    stretch: { ...layer.stretch },
+    stretchPreset: layer.stretchPreset,
+    colormap: layer.colormap,
+  };
   layer.band = band;
-  // Min/max right away, then the layer's preset once its histogram is in
-  const bandStats = layer.band_stats[band - 1];
-  if (bandStats) {
-    layer.stretch.min = bandStats.min;
-    layer.stretch.max = bandStats.max;
-  }
-  const preset = layer.stretchPreset ?? 'minmax';
-  if (preset !== 'minmax' && preset !== 'custom') {
-    void applyStretchPreset(manager, id, preset, 'grayscale');
+  const saved = memory[band];
+  if (saved) {
+    layer.stretch = { ...saved.stretch };
+    layer.stretchPreset = saved.stretchPreset;
+    layer.colormap = saved.colormap;
   } else {
-    layer.stretchPreset = 'minmax';
+    // Min/max right away, then the layer's preset once its histogram is in.
+    // A custom stretch was set for the previous band: the default preset.
+    const bandStats = layer.band_stats[band - 1];
+    if (bandStats) {
+      layer.stretch = { min: bandStats.min, max: bandStats.max, gamma: layer.stretch.gamma };
+    }
+    const previous = layer.stretchPreset ?? 'minmax';
+    const preset = previous === 'custom' ? DEFAULT_STRETCH_PRESET : previous;
+    if (preset !== 'minmax' && preset !== 'custom') {
+      void applyStretchPreset(manager, id, preset, 'grayscale');
+    } else {
+      layer.stretchPreset = 'minmax';
+    }
   }
   if (layer.equalize) {
     void getBandHistogram(datasetOf(layer), band).then(() => manager.refreshLayerTiles(id));
@@ -1003,8 +1132,7 @@ export function refreshLayerTiles(manager: LayerManagerInterface, id: string): v
 
   // Force map to reload tiles - update tiles URL with cache buster
   const source = manager.mapManager.map.getSource(sourceId) as
-    | maplibregl.RasterTileSource
-    | undefined;
+    maplibregl.RasterTileSource | undefined;
   if (source) {
     const cacheBuster = Date.now();
     source.setTiles([`${protocolName}://{z}/{x}/{y}?v=${cacheBuster}`]);

@@ -58,7 +58,8 @@ export interface ProjectMapManager {
 export interface ProjectLayerManager {
   layers: Map<string, Layer>;
   layerOrder: string[];
-  addRasterLayer: (filePath: string) => Promise<RasterLayer>;
+  addRasterLayer: (filePath: string, options?: { splitSources?: boolean }) => Promise<RasterLayer>;
+  createSensorLayer: (stackId: string, sensorIndex: number) => string | null;
   addVectorLayer: (filePath: string) => Promise<VectorLayer>;
   removeLayer: (id: string) => Promise<void>;
   renameLayer: (id: string, name: string) => void;
@@ -113,7 +114,8 @@ interface ViewData {
 }
 
 /** How a raster layer was made: opened from a file, or derived from another layer */
-export type RasterLayerKind = 'file' | 'rgbComposition' | 'crossLayerComposition' | 'bandMath';
+export type RasterLayerKind =
+  'file' | 'rgbComposition' | 'crossLayerComposition' | 'bandMath' | 'sensor';
 
 /** Raster display settings, all optional so older or partial files load */
 export interface RasterDisplayData {
@@ -140,6 +142,8 @@ export interface RasterLayerData {
   kind?: RasterLayerKind;
   /** Saved ID of the layer a derived layer reads */
   sourceId?: string;
+  /** Sensor layer: index of the sensor in the stack's sources */
+  sensorIndex?: number;
   display?: RasterDisplayData;
   // Version 1.0 fields
   filePath?: string;
@@ -181,6 +185,7 @@ const clone = <T>(value: T): T => (value === undefined ? value : structuredClone
 
 function rasterKind(layer: RasterLayer): RasterLayerKind {
   if (layer.isBandMathLayer) return 'bandMath';
+  if (layer.isSensorLayer) return 'sensor';
   if (layer.isCrossLayerComposition) return 'crossLayerComposition';
   if (layer.isComposition) return 'rgbComposition';
   return 'file';
@@ -213,6 +218,7 @@ export function serializeLayer(layer: Layer): LayerData {
     opacity: layer.opacity,
     kind: rasterKind(layer),
     sourceId: layer.sourceLayerId,
+    sensorIndex: layer.isSensorLayer ? layer.sensorIndex : undefined,
     display: clone({
       displayMode: layer.displayMode,
       band: layer.band,
@@ -561,7 +567,8 @@ export class ProjectManager {
         const layer =
           data.type === 'vector' || VECTOR_EXTENSIONS.includes(ext)
             ? await lm.addVectorLayer(data.path)
-            : await lm.addRasterLayer(data.path);
+            : // Saved sensor layers are restored as saved, not split again
+              await lm.addRasterLayer(data.path, { splitSources: false });
         newIds.set(data.id, layer.id);
       } catch (error) {
         log.warn('Failed to restore layer', { path: data.path, error: String(error) });
@@ -642,6 +649,11 @@ export class ProjectManager {
 
     const sourceId = data.sourceId && newIds.get(data.sourceId);
     if (!sourceId) throw new Error('Source layer missing');
+    if (data.kind === 'sensor') {
+      const id = lm.createSensorLayer(sourceId, data.sensorIndex ?? -1);
+      if (!id) throw new Error('Sensor missing from the stack');
+      return id;
+    }
     if (data.kind === 'bandMath') {
       const math = data.display?.bandMath;
       if (!math?.expression) throw new Error('No expression');

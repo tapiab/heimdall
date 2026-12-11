@@ -60,6 +60,35 @@ export interface BandStats {
   significant_bits?: number | null;
 }
 
+// ==================== Band Descriptions ====================
+
+/** Label and spectral position of one band (from the file, or a VRT's source file) */
+export interface BandInfo {
+  band: number;
+  description?: string | null;
+  /** Center wavelength, nm */
+  wavelength_nm?: number | null;
+  /** STAC common name: red, nir, swir16... */
+  common_name?: string | null;
+  /** Index into the layer's `sources` */
+  source?: number | null;
+}
+
+/** Bands of a VRT read from one source file: one sensor of a multi-sensor stack */
+export interface SourceGroup {
+  name: string;
+  path: string;
+  /** 1-indexed bands of the stack */
+  bands: number[];
+  native_bounds: [number, number, number, number];
+  /** Footprint in EPSG:4326 */
+  bounds: [number, number, number, number];
+  /** Source pixel size in the stack's CRS units */
+  pixel_size: number;
+  /** True colour bands, when the group's wavelengths give them */
+  rgb_bands?: [number, number, number] | null;
+}
+
 // ==================== Stretch Settings ====================
 
 /**
@@ -120,6 +149,13 @@ export interface RgbStretchSettings {
   r: StretchSettings;
   g: StretchSettings;
   b: StretchSettings;
+}
+
+/** Grayscale display a band had when another band was picked */
+export interface BandDisplay {
+  stretch: StretchSettings;
+  stretchPreset?: StretchPreset;
+  colormap?: ColormapName;
 }
 
 /** RGB band assignments */
@@ -215,6 +251,18 @@ export interface RasterLayer extends BaseLayer {
   rpc_default_height?: number | null;
   /** Terrain used to project an RPC layer */
   rpcElevation?: RpcElevation;
+  /** Label and wavelength of each band, in band order */
+  band_info?: BandInfo[];
+  /** A VRT's bands grouped by source file (sensor), when it stacks 2+ files */
+  sources?: SourceGroup[];
+  /** Layer showing one sensor of a stack: reads `sourceLayerId`'s dataset */
+  isSensorLayer?: boolean;
+  /** Index of the sensor in the stack's `sources` */
+  sensorIndex?: number;
+  /** Bands the layer offers (a sensor's bands); all bands when absent */
+  bandSubset?: number[];
+  /** Grayscale display of bands shown before, restored when picked again */
+  bandDisplay?: Record<number, BandDisplay>;
   /** Large local raster without overviews: offer to build them */
   suggest_overviews?: boolean;
   /** Pixel scale for non-georeferenced images */

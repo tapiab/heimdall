@@ -55,10 +55,10 @@ type TileRenderer = (
 ) => Promise<Uint8ClampedArray<ArrayBuffer> | null>;
 
 /** Fallback stretch from band statistics, gamma 1 */
-function statsStretch(layer: RasterLayer): StretchSettings {
+function statsStretch(layer: RasterLayer, band = 1): StretchSettings {
   return {
-    min: layer.band_stats[0]?.min || 0,
-    max: layer.band_stats[0]?.max || 255,
+    min: layer.band_stats[band - 1]?.min || 0,
+    max: layer.band_stats[band - 1]?.max || 255,
     gamma: 1.0,
   };
 }
@@ -124,7 +124,8 @@ async function renderCrossLayerRgb(
   manager: LayerManagerInterface,
   layer: RasterLayer,
   stretches: (
-    layers: [RasterLayer, RasterLayer, RasterLayer]
+    layers: [RasterLayer, RasterLayer, RasterLayer],
+    bands: [number, number, number]
   ) => [StretchSettings, StretchSettings, StretchSettings],
   coord: TileCoord,
   signal: AbortSignal
@@ -141,19 +142,26 @@ async function renderCrossLayerRgb(
 
   // Synthetic pixel coordinates unless all three are georeferenced
   const pixel = layers.some(l => !l.is_georeferenced);
-  const bandNumbers = [cross.rBand || 1, cross.gBand || 1, cross.bBand || 1];
+  const bandNumbers: [number, number, number] = [
+    cross.rBand || 1,
+    cross.gBand || 1,
+    cross.bBand || 1,
+  ];
   const resampling = toResamplingKernel(layer.adjust?.resampling);
   const planes = await Promise.all(
-    [cross.rLayerId, cross.gLayerId, cross.bLayerId].map(async (datasetId, i) => {
-      const [plane] = await fetchRawTile(
-        { datasetId, bands: [bandNumbers[i]], pixel, resampling },
-        coord,
-        signal
-      );
-      return plane;
-    })
+    // Band math and sensor layers read another layer's dataset
+    layers
+      .map(l => l.sourceLayerId ?? l.id)
+      .map(async (datasetId, i) => {
+        const [plane] = await fetchRawTile(
+          { datasetId, bands: [bandNumbers[i]], pixel, resampling },
+          coord,
+          signal
+        );
+        return plane;
+      })
   );
-  return renderRgb(planes as [RawBand, RawBand, RawBand], stretches(layers));
+  return renderRgb(planes as [RawBand, RawBand, RawBand], stretches(layers, bandNumbers));
 }
 
 /**
@@ -183,7 +191,11 @@ export function setupTileProtocol(
       return renderCrossLayerRgb(
         manager,
         layer,
-        ([r, g, b]) => [statsStretch(r), statsStretch(g), statsStretch(b)],
+        ([r, g, b], [rb, gb, bb]) => [
+          statsStretch(r, rb),
+          statsStretch(g, gb),
+          statsStretch(b, bb),
+        ],
         coord,
         signal
       );
@@ -257,10 +269,10 @@ export function setupCrossLayerCompositionTileProtocol(
     const rendered = await renderCrossLayerRgb(
       manager,
       layer,
-      ([r, g, b]) => [
-        layer.rgbStretch?.r ?? statsStretch(r),
-        layer.rgbStretch?.g ?? statsStretch(g),
-        layer.rgbStretch?.b ?? statsStretch(b),
+      ([r, g, b], [rb, gb, bb]) => [
+        layer.rgbStretch?.r ?? statsStretch(r, rb),
+        layer.rgbStretch?.g ?? statsStretch(g, gb),
+        layer.rgbStretch?.b ?? statsStretch(b, bb),
       ],
       coord,
       signal

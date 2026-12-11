@@ -42,7 +42,8 @@ export async function createRgbCompositionLayer(
     path: `RGB Composite: ${sourceName}`,
     type: 'raster',
     isComposition: true,
-    sourceLayerId,
+    // Band math and sensor layers have no dataset of their own: read theirs
+    sourceLayerId: sourceLayer.sourceLayerId ?? sourceLayerId,
     // Copy relevant metadata from source
     width: sourceLayer.width,
     height: sourceLayer.height,
@@ -82,7 +83,7 @@ export async function createRgbCompositionLayer(
  * Add a layer derived from another one (its tile protocol already set up) on
  * top of the map and the layer list, and select it.
  */
-function addDerivedLayer(manager: LayerManagerInterface, layer: RasterLayer): void {
+export function addDerivedLayer(manager: LayerManagerInterface, layer: RasterLayer): void {
   const { id } = layer;
   manager.layers.set(id, layer);
   manager.layerOrder.push(id);
@@ -155,6 +156,11 @@ export async function createBandMathLayer(
     displayName: `${compiled.expression} · ${sourceName}`,
     sourceLayerId: datasetId,
     isBandMathLayer: true,
+    // Expressions read any band of the dataset
+    isSensorLayer: false,
+    sensorIndex: undefined,
+    bandSubset: undefined,
+    bandDisplay: {},
     visible: true,
     opacity: 1,
     displayMode: 'grayscale',
@@ -211,9 +217,24 @@ export async function createCrossLayerRgbCompositionLayer(
   const compositionId = `cross-rgb-comp-${Date.now()}`;
 
   // Get names for the composition
-  const rName = rLayer.path.split('/').pop()?.split('\\').pop() || 'Unknown';
-  const gName = gLayer.path.split('/').pop()?.split('\\').pop() || 'Unknown';
-  const bName = bLayer.path.split('/').pop()?.split('\\').pop() || 'Unknown';
+  const nameOf = (l: RasterLayer) =>
+    l.displayName || l.path.split('/').pop()?.split('\\').pop() || 'Unknown';
+  const [rName, gName, bName] = [nameOf(rLayer), nameOf(gLayer), nameOf(bLayer)];
+  const statsOf = (l: RasterLayer, band: number | undefined) =>
+    l.band_stats[(band || 1) - 1] || { min: 0, max: 255 };
+  const stretchOf = (
+    l: RasterLayer,
+    band: number | undefined,
+    stats: { min: number; max: number }
+  ) =>
+    l.band === (band || 1) && l.displayMode === 'grayscale' && !l.bandMath
+      ? { ...l.stretch }
+      : { min: stats.min || 0, max: stats.max || 255, gamma: 1.0 };
+  const [rStats, gStats, bStats] = [
+    statsOf(rLayer, rBand),
+    statsOf(gLayer, gBand),
+    statsOf(bLayer, bBand),
+  ];
 
   // Create the composition layer data
   const compositionLayer: RasterLayer = {
@@ -237,32 +258,16 @@ export async function createCrossLayerRgbCompositionLayer(
     bands: 3,
     bounds: rLayer.bounds,
     is_georeferenced: rLayer.is_georeferenced,
-    band_stats: [
-      rLayer.band_stats[0] || { min: 0, max: 255 },
-      gLayer.band_stats[0] || { min: 0, max: 255 },
-      bLayer.band_stats[0] || { min: 0, max: 255 },
-    ],
+    band_stats: [rStats, gStats, bStats],
     visible: true,
     opacity: 1.0,
     displayMode: 'crossLayerRgb',
-    // RGB stretch settings
+    // RGB stretch settings: each layer's own stretch when it shows that band
     rgbBands: { r: 1, g: 1, b: 1 },
     rgbStretch: {
-      r: {
-        min: rLayer.band_stats[0]?.min || 0,
-        max: rLayer.band_stats[0]?.max || 255,
-        gamma: 1.0,
-      },
-      g: {
-        min: gLayer.band_stats[0]?.min || 0,
-        max: gLayer.band_stats[0]?.max || 255,
-        gamma: 1.0,
-      },
-      b: {
-        min: bLayer.band_stats[0]?.min || 0,
-        max: bLayer.band_stats[0]?.max || 255,
-        gamma: 1.0,
-      },
+      r: stretchOf(rLayer, rBand, rStats),
+      g: stretchOf(gLayer, gBand, gStats),
+      b: stretchOf(bLayer, bBand, bStats),
     },
     // For grayscale fallback
     band: 1,
@@ -341,8 +346,7 @@ export function refreshCompositionTiles(manager: LayerManagerInterface, id: stri
 
   // Force map to reload tiles
   const source = manager.mapManager.map.getSource(sourceId) as
-    | maplibregl.RasterTileSource
-    | undefined;
+    maplibregl.RasterTileSource | undefined;
   if (source) {
     const cacheBuster = Date.now();
     source.setTiles([`${protocolName}://{z}/{x}/{y}?v=${cacheBuster}`]);
