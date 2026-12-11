@@ -61,7 +61,7 @@
 
 - **Pixel inspection.** Value and altitude under the cursor.
 - **Value profile.** All bands along a line, with per-band normalisation, map hover marker and CSV export.
-- **Region statistics.** Per-band mean, median, σ, SNR, min/max and 2–98 % percentiles for a box, or the spectrum of a single pixel.
+- **Region statistics.** Per-band mean, median, σ, SNR, min/max and 2–98 % percentiles for a box, or the spectrum of a single pixel. When bands carry wavelengths the spectrum is plotted by wavelength, one line per sensor of a multi-sensor stack (log axis from VNIR to thermal, optional per-sensor scaling).
 - **Image statistics.** Full-resolution band stats, plus column/line charts that flag outlier columns and lines.
 - **Band math.** Normalized difference, ratio, difference or a custom expression (`b1..bN`, `+ - * / ^`, `abs sqrt log exp min max`). Save the result as its own layer.
 - **Measurement.** Distance measurement and elevation profiles.
