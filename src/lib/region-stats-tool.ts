@@ -25,6 +25,9 @@ import {
   type AnalysisTarget,
 } from './analysis-common';
 import { showError, showToast } from './notifications';
+import { bandLabel, formatWavelength } from './layer-manager/bands';
+import type { BandInfo, SourceGroup } from './layer-manager/types';
+import { sensorColor, sensorSeries, sensorsOf, spectralAxis, wavelengthTicks } from './spectrum';
 
 /** Statistics of one band (from `get_region_statistics`) */
 export interface RegionBandStats {
@@ -64,12 +67,43 @@ const COLUMNS: Array<[keyof RegionBandStats, string]> = [
   ['count', 'Valid'],
 ];
 
-/** CSV of the region statistics, one row per band */
-export function regionStatsCsv(stats: RegionStatistics): string {
+/** What the panel knows about the dataset's bands */
+interface BandContext {
+  info?: BandInfo[];
+  sources?: SourceGroup[];
+}
+
+/** CSV of the region statistics, one row per band (with wavelength and sensor when known) */
+export function regionStatsCsv(stats: RegionStatistics, context: BandContext = {}): string {
+  const { info, sources = [] } = context;
+  const withWavelength = !!info?.some(i => i.wavelength_nm);
+  const withSensor = sources.length >= 2;
+  const extra = (band: number): Array<string | number | null> => {
+    const i = info?.[band - 1];
+    return [
+      ...(withWavelength ? [i?.wavelength_nm ?? null] : []),
+      ...(withSensor ? [i?.source != null ? (sources[i.source]?.name ?? null) : null] : []),
+    ];
+  };
   return toCsv(
-    ['band', 'mean', 'median', 'sigma', 'snr', 'min', 'max', 'p2', 'p98', 'valid', 'nodata'],
+    [
+      'band',
+      ...(withWavelength ? ['wavelength_nm'] : []),
+      ...(withSensor ? ['sensor'] : []),
+      'mean',
+      'median',
+      'sigma',
+      'snr',
+      'min',
+      'max',
+      'p2',
+      'p98',
+      'valid',
+      'nodata',
+    ],
     stats.bands.map(b => [
       b.band,
+      ...extra(b.band),
       b.mean,
       b.median,
       b.sigma,
@@ -93,6 +127,10 @@ export class RegionStatsTool {
   private box: HTMLDivElement | null = null;
   /** Bumped per request so a slow answer can't overwrite a newer region */
   private request = 0;
+  /** Spectrum x axis, kept between regions */
+  private spectrumAxis: 'band' | 'wavelength' = 'wavelength';
+  /** Scale each sensor's spectrum to its own peak */
+  private scalePerSensor = false;
 
   constructor(mapManager: AnalysisMapManager, layerManager: AnalysisLayerManager) {
     this.mapManager = mapManager;
@@ -288,6 +326,15 @@ export class RegionStatsTool {
     }
   }
 
+  /** Band labels and sensors of the target's dataset */
+  private bandContext(target: AnalysisTarget): BandContext {
+    const dataset = this.layerManager.layers.get(target.datasetId) as
+      | AnalysisTarget['layer']
+      | undefined;
+    const layer = dataset?.type === 'raster' && dataset.band_info?.length ? dataset : target.layer;
+    return { info: layer.band_info, sources: layer.sources };
+  }
+
   private renderPanel(target: AnalysisTarget, stats: RegionStatistics | null): void {
     let panel = document.getElementById('region-stats-panel');
     if (!panel) {
@@ -297,6 +344,21 @@ export class RegionStatsTool {
       document.body.appendChild(panel);
     }
     const highlighted = new Set(displayedBands(target.layer, target.bandCount));
+    const context = this.bandContext(target);
+    const { info: bandInfos, sources = [] } = context;
+    const withWavelength = !!bandInfos?.some(i => i.wavelength_nm);
+    const withSensor = sources.length >= 2;
+    const sensorOf = (band: number) => {
+      const index = bandInfos?.[band - 1]?.source;
+      return index != null ? sources[index] : undefined;
+    };
+    const labelCells = (band: number) => {
+      const wavelength = bandInfos?.[band - 1]?.wavelength_nm;
+      return (
+        (withWavelength ? `<td>${wavelength ? formatWavelength(wavelength) : ''}</td>` : '') +
+        (withSensor ? `<td>${escapeHtml(sensorOf(band)?.name ?? '')}</td>` : '')
+      );
+    };
     const info = stats
       ? (stats.width * stats.height === 1
           ? `Pixel (${stats.x}, ${stats.y})`
@@ -307,7 +369,7 @@ export class RegionStatsTool {
       ? stats.bands
           .map(
             b =>
-              `<tr class="${highlighted.has(b.band) ? 'highlighted' : ''}"><td>B${b.band}</td>${COLUMNS.map(
+              `<tr class="${highlighted.has(b.band) ? 'highlighted' : ''}"><td title="${escapeHtml(bandLabel({ band_info: bandInfos }, b.band))}">B${b.band}</td>${labelCells(b.band)}${COLUMNS.map(
                 ([key]) => `<td>${formatNumber(b[key] as number | null)}</td>`
               ).join('')}</tr>`
           )
@@ -326,7 +388,7 @@ export class RegionStatsTool {
         <div class="region-stats-info">${info}</div>
         ${
           stats
-            ? `<table class="region-stats-table"><thead><tr><th>Band</th>${COLUMNS.map(
+            ? `<table class="region-stats-table"><thead><tr><th>Band</th>${withWavelength ? '<th>λ</th>' : ''}${withSensor ? '<th>Sensor</th>' : ''}${COLUMNS.map(
                 ([, label]) => `<th>${label}</th>`
               ).join('')}</tr></thead><tbody>${rows}</tbody></table>`
             : ''
@@ -334,19 +396,51 @@ export class RegionStatsTool {
         ${
           stats && stats.bands.length >= 3
             ? `<div class="region-stats-spectrum">
-                <div class="image-stats-chart-header"><span>Spectrum (mean ± σ)</span><span class="image-stats-readout"></span></div>
+                <div class="image-stats-chart-header">
+                  <span>Spectrum (mean ± σ)</span>
+                  ${
+                    spectralAxis(
+                      bandInfos,
+                      stats.bands.map(b => b.band)
+                    )
+                      ? `<select class="spectrum-axis" title="Spectrum x axis">
+                          <option value="wavelength" ${this.spectrumAxis === 'wavelength' ? 'selected' : ''}>By wavelength</option>
+                          <option value="band" ${this.spectrumAxis === 'band' ? 'selected' : ''}>By band</option>
+                        </select>`
+                      : ''
+                  }
+                  ${
+                    withSensor
+                      ? `<label class="spectrum-scale" title="Divide each sensor's values by its largest mean, to compare shapes across sensors of different units"><input type="checkbox" ${this.scalePerSensor ? 'checked' : ''}> Scale per sensor</label>`
+                      : ''
+                  }
+                  <span class="image-stats-readout"></span>
+                </div>
                 <canvas></canvas>
+                <div class="spectrum-legend"></div>
               </div>`
             : ''
         }
       </div>`;
-    if (stats && stats.bands.length >= 3) this.attachSpectrum(panel, stats);
+    if (stats && stats.bands.length >= 3) {
+      this.attachSpectrum(panel, stats, context);
+      const axisSelect = panel.querySelector('.spectrum-axis') as HTMLSelectElement | null;
+      axisSelect?.addEventListener('change', () => {
+        this.spectrumAxis = axisSelect.value === 'band' ? 'band' : 'wavelength';
+        this.renderPanel(target, stats);
+      });
+      const scaleBox = panel.querySelector('.spectrum-scale input') as HTMLInputElement | null;
+      scaleBox?.addEventListener('change', () => {
+        this.scalePerSensor = scaleBox.checked;
+        this.renderPanel(target, stats);
+      });
+    }
 
     panel
       .querySelector('[data-action="close"]')
       ?.addEventListener('click', () => this.deactivate());
     if (stats) {
-      const csv = regionStatsCsv(stats);
+      const csv = regionStatsCsv(stats, context);
       panel
         .querySelector('[data-action="copy"]')
         ?.addEventListener('click', () => void copyText(csv, 'Statistics'));
@@ -359,15 +453,84 @@ export class RegionStatsTool {
     }
   }
 
-  /** Mean ± sigma per band, with a hover readout */
-  private attachSpectrum(panel: HTMLElement, stats: RegionStatistics): void {
-    const canvas = panel.querySelector('.region-stats-spectrum canvas') as HTMLCanvasElement | null;
-    const readout = panel.querySelector('.region-stats-spectrum .image-stats-readout');
-    if (!canvas || !readout) return;
+  /**
+   * Mean ± sigma per band, with a hover readout: by band number, or by
+   * wavelength with one line per sensor when the bands' wavelengths are known
+   */
+  private attachSpectrum(panel: HTMLElement, stats: RegionStatistics, context: BandContext): void {
+    const container = panel.querySelector('.region-stats-spectrum');
+    const canvas = container?.querySelector('canvas') as HTMLCanvasElement | null;
+    const readout = container?.querySelector('.image-stats-readout');
+    const legend = container?.querySelector('.spectrum-legend') as HTMLElement | null;
+    if (!container || !canvas || !readout || !legend) return;
+    const { info, sources = [] } = context;
+    const single = stats.width * stats.height === 1;
+    const byBand = new Map(stats.bands.map(b => [b.band, b]));
+    const axis = spectralAxis(
+      info,
+      stats.bands.map(b => b.band)
+    );
+
+    const sensorName = (sensor: number | null | undefined) =>
+      sensor != null ? sources[sensor]?.name : undefined;
+
+    if (axis && this.spectrumAxis === 'wavelength') {
+      const scale = this.scalePerSensor && sources.length >= 2;
+      const series = sensorSeries(axis, band => byBand.get(band), { spread: !single, scale });
+      const min = axis.wavelengths[0];
+      const max = axis.wavelengths[axis.wavelengths.length - 1];
+      const draw = (cursor: number | null) =>
+        drawLineChart(canvas, series, {
+          x: axis.wavelengths,
+          xScale: axis.log ? 'log' : 'linear',
+          xTicks: wavelengthTicks(min, max, axis.log),
+          formatX: formatWavelength,
+          dots: axis.bands.length <= 64,
+          cursor,
+        });
+      const sensors = sensorsOf(axis);
+      legend.innerHTML =
+        sensors.length > 1
+          ? sensors
+              .map(
+                s =>
+                  `<span><i style="background:${sensorColor(s)}"></i>${escapeHtml(sensorName(s) ?? 'Other')}</span>`
+              )
+              .join('')
+          : '';
+      const skipped = stats.bands.length - axis.bands.length;
+      if (skipped > 0) {
+        legend.insertAdjacentHTML(
+          'beforeend',
+          `<span class="spectrum-note">${skipped} band(s) without wavelength not shown</span>`
+        );
+      }
+      let layout = draw(null);
+      canvas.addEventListener('mousemove', e => {
+        const index = layout.indexAt(e.clientX - canvas.getBoundingClientRect().left);
+        layout = draw(index);
+        if (index == null) {
+          readout.textContent = '';
+          return;
+        }
+        const band = axis.bands[index];
+        const b = byBand.get(band);
+        const sensor = sensorName(axis.sensors[index]);
+        readout.textContent = b
+          ? `B${band} · ${formatWavelength(axis.wavelengths[index])}${sensor ? ` · ${sensor}` : ''}: ${formatNumber(b.mean)}${single ? '' : ` ± ${formatNumber(b.sigma)}`}`
+          : '';
+      });
+      canvas.addEventListener('mouseleave', () => {
+        layout = draw(null);
+        readout.textContent = '';
+      });
+      return;
+    }
+
+    legend.innerHTML = '';
     const mean = stats.bands.map(b => b.mean);
     const spread = (sign: number) =>
       stats.bands.map(b => (b.mean != null && b.sigma != null ? b.mean + sign * b.sigma : null));
-    const single = stats.width * stats.height === 1;
     const draw = (cursor: number | null) =>
       drawLineChart(
         canvas,
@@ -393,7 +556,7 @@ export class RegionStatsTool {
       layout = draw(index);
       const b = index == null ? null : stats.bands[index];
       readout.textContent = b
-        ? `B${b.band}: ${formatNumber(b.mean)}${single ? '' : ` ± ${formatNumber(b.sigma)}`}`
+        ? `${bandLabel({ band_info: info }, b.band)}: ${formatNumber(b.mean)}${single ? '' : ` ± ${formatNumber(b.sigma)}`}`
         : '';
     });
     canvas.addEventListener('mouseleave', () => {
