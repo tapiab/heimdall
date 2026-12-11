@@ -4,17 +4,19 @@
  */
 
 import { open } from '@tauri-apps/plugin-dialog';
-import type {
-  BandMathSettings,
-  LayerManagerInterface,
-  RasterLayer,
-  VectorLayer,
-  CrossLayerRgbConfig,
-  LayerManagerOptions,
-  RpcElevation,
-  RasterAdjust,
-  StretchPreset,
-  BandStats,
+import {
+  toResamplingKernel,
+  type BandMathSettings,
+  type LayerManagerInterface,
+  type RasterLayer,
+  type VectorLayer,
+  type CrossLayerRgbConfig,
+  type LayerManagerOptions,
+  type RpcElevation,
+  type RasterAdjust,
+  type StretchPreset,
+  type BandStats,
+  type ResamplingKernel,
 } from './types';
 import { computeFilterableFields, type FilterableField } from './vector-handler';
 import {
@@ -28,6 +30,14 @@ import { STRETCH_PRESET_LABELS, bitRange, DEFAULT_STRETCH_PRESET } from './stret
 import { BAND_MATH_TEMPLATES, type BandMathTemplate } from './band-math';
 import { DEFAULT_ADJUST } from './raster-handler';
 import { showToast } from '../notifications';
+
+/** Resampling kernels offered per raster layer, with their labels */
+const RESAMPLING_OPTIONS: ReadonlyArray<[ResamplingKernel, string]> = [
+  ['lanczos', 'Lanczos3 (sharp)'],
+  ['cubic', 'Cubic'],
+  ['bilinear', 'Bilinear'],
+  ['nearest', 'Nearest (pixels)'],
+];
 
 /** Extended LayerManager interface with UI-specific properties */
 interface LayerManagerWithUI extends LayerManagerInterface {
@@ -1068,6 +1078,7 @@ function renderStretchPresetControl(
 /** Brightness, contrast, saturation and interpolation (applied on the GPU) */
 function renderDisplayAdjustControls(layer: RasterLayer): string {
   const adjust = { ...DEFAULT_ADJUST, ...layer.adjust };
+  const resampling = toResamplingKernel(adjust.resampling);
   const slider = (key: 'brightness' | 'contrast' | 'saturation', label: string): string => `
     <div class="control-section">
       <label>${label} <span class="value-display">${adjust[key].toFixed(2)}</span></label>
@@ -1075,10 +1086,12 @@ function renderDisplayAdjustControls(layer: RasterLayer): string {
     </div>`;
   return `
     <div class="control-section">
-      <label>Interpolation</label>
+      <label>Resampling</label>
       <select id="adjust-resampling">
-        <option value="linear" ${adjust.resampling === 'linear' ? 'selected' : ''}>Linear</option>
-        <option value="nearest" ${adjust.resampling === 'nearest' ? 'selected' : ''}>Nearest (pixels)</option>
+        ${RESAMPLING_OPTIONS.map(
+          ([value, label]) =>
+            `<option value="${value}" ${resampling === value ? 'selected' : ''}>${label}</option>`
+        ).join('')}
       </select>
     </div>
     ${slider('brightness', 'Brightness')}
@@ -1121,7 +1134,7 @@ function attachDisplayAdjustListeners(manager: LayerManagerWithUI): void {
   resampling?.addEventListener('change', () => {
     if (manager.selectedLayerId) {
       manager.setLayerAdjust(manager.selectedLayerId, {
-        resampling: resampling.value === 'nearest' ? 'nearest' : 'linear',
+        resampling: toResamplingKernel(resampling.value),
       });
     }
   });

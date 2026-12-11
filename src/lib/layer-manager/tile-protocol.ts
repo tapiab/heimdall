@@ -15,6 +15,7 @@ import {
   type RasterLayer,
   type Layer,
   type StretchSettings,
+  toResamplingKernel,
 } from './types';
 import { logger } from '../logger';
 import { equalizationLut, peekBandHistogram } from './stretch-presets';
@@ -104,7 +105,12 @@ async function renderDatasetRgb(
   signal: AbortSignal
 ): Promise<Uint8ClampedArray<ArrayBuffer>> {
   const { r, g, b } = layer.rgbBands;
-  const bands = await fetchRawTile({ datasetId, bands: [r, g, b], pixel }, coord, signal);
+  const resampling = toResamplingKernel(layer.adjust?.resampling);
+  const bands = await fetchRawTile(
+    { datasetId, bands: [r, g, b], pixel, resampling },
+    coord,
+    signal
+  );
   const { rgbStretch } = layer;
   return renderRgb(bands as [RawBand, RawBand, RawBand], [
     rgbStretch.r,
@@ -136,10 +142,11 @@ async function renderCrossLayerRgb(
   // Synthetic pixel coordinates unless all three are georeferenced
   const pixel = layers.some(l => !l.is_georeferenced);
   const bandNumbers = [cross.rBand || 1, cross.gBand || 1, cross.bBand || 1];
+  const resampling = toResamplingKernel(layer.adjust?.resampling);
   const planes = await Promise.all(
     [cross.rLayerId, cross.gLayerId, cross.bLayerId].map(async (datasetId, i) => {
       const [plane] = await fetchRawTile(
-        { datasetId, bands: [bandNumbers[i]], pixel },
+        { datasetId, bands: [bandNumbers[i]], pixel, resampling },
         coord,
         signal
       );
@@ -169,6 +176,7 @@ export function setupTileProtocol(
     }
     const datasetId = layer.sourceLayerId ?? layerId;
     const pixel = !layer.is_georeferenced;
+    const resampling = toResamplingKernel(layer.adjust?.resampling);
 
     if (layer.displayMode === 'crossLayerRgb' && layer.crossLayerRgb) {
       // Per-source band statistics, as the cross-layer controls have no stretch
@@ -185,13 +193,21 @@ export function setupTileProtocol(
     }
     if (layer.bandMath) {
       const compiled = compileBandMathCached(layer.bandMath.expression, layer.bands);
-      const planes = await fetchRawTile({ datasetId, bands: compiled.bands, pixel }, coord, signal);
+      const planes = await fetchRawTile(
+        { datasetId, bands: compiled.bands, pixel, resampling },
+        coord,
+        signal
+      );
       if (planes.some(p => !p)) return null;
       const byBand = new Map(compiled.bands.map((b, i) => [b, planes[i] as Float32Array]));
       const values = compiled.evaluate(byBand, TILE_SIZE * TILE_SIZE);
       return renderGrayscale(values, layer.stretch, layer.colormap ?? 'gray');
     }
-    const [band] = await fetchRawTile({ datasetId, bands: [layer.band], pixel }, coord, signal);
+    const [band] = await fetchRawTile(
+      { datasetId, bands: [layer.band], pixel, resampling },
+      coord,
+      signal
+    );
     const histogram = layer.equalize ? peekBandHistogram(datasetId, layer.band) : undefined;
     const equalize = histogram ? equalizationLut(histogram, layer.stretch) : undefined;
     return renderGrayscale(band, layer.stretch, layer.colormap ?? 'gray', equalize);

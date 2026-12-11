@@ -21,16 +21,18 @@ import {
   histogramMean,
 } from './stretch-presets';
 import { compileBandMath, sampleBandMathStretch } from './band-math';
-import type {
-  BandMathSettings,
-  LayerManagerInterface,
-  RasterLayer,
-  BandStats,
-  DisplayMode,
-  RasterAdjust,
-  RgbBands,
-  RpcElevation,
-  StretchPreset,
+import {
+  DEFAULT_RESAMPLING,
+  toResamplingKernel,
+  type BandMathSettings,
+  type LayerManagerInterface,
+  type RasterLayer,
+  type BandStats,
+  type DisplayMode,
+  type RasterAdjust,
+  type RgbBands,
+  type RpcElevation,
+  type StretchPreset,
 } from './types';
 
 const log = logger.child('LayerManager:Raster');
@@ -461,10 +463,14 @@ export const DEFAULT_ADJUST: RasterAdjust = {
   brightness: 0,
   contrast: 0,
   saturation: 0,
-  resampling: 'linear',
+  resampling: DEFAULT_RESAMPLING,
 };
 
-/** Apply brightness, contrast, saturation and resampling to a map layer. */
+/**
+ * Apply brightness, contrast and saturation to a map layer. MapLibre samples
+ * the tiles with nearest only when the backend kernel is nearest, so pixels
+ * stay square when zoomed past the tile resolution.
+ */
 function applyRasterPaint(manager: LayerManagerInterface, id: string, adjust: RasterAdjust): void {
   const { map } = manager.mapManager;
   const layerId = `raster-layer-${id}`;
@@ -474,12 +480,17 @@ function applyRasterPaint(manager: LayerManagerInterface, id: string, adjust: Ra
   map.setPaintProperty(layerId, 'raster-brightness-max', 1 + Math.min(0, adjust.brightness));
   map.setPaintProperty(layerId, 'raster-contrast', adjust.contrast);
   map.setPaintProperty(layerId, 'raster-saturation', adjust.saturation);
-  map.setPaintProperty(layerId, 'raster-resampling', adjust.resampling);
+  map.setPaintProperty(
+    layerId,
+    'raster-resampling',
+    adjust.resampling === 'nearest' ? 'nearest' : 'linear'
+  );
 }
 
 /**
- * Change brightness, contrast, saturation or resampling. MapLibre applies
- * them on the GPU, so tiles are not re-rendered.
+ * Change brightness, contrast, saturation or resampling. MapLibre applies the
+ * first three on the GPU without re-rendering; a new resampling kernel
+ * reloads the tiles, which the backend warps with that kernel.
  */
 export function setLayerAdjust(
   manager: LayerManagerInterface,
@@ -488,8 +499,12 @@ export function setLayerAdjust(
 ): void {
   const layer = manager.layers.get(id) as RasterLayer | undefined;
   if (!layer || layer.type !== 'raster') return;
-  layer.adjust = { ...DEFAULT_ADJUST, ...layer.adjust, ...patch };
-  applyRasterPaint(manager, id, layer.adjust);
+  const previous = toResamplingKernel(layer.adjust?.resampling);
+  const adjust = { ...DEFAULT_ADJUST, ...layer.adjust, ...patch };
+  adjust.resampling = toResamplingKernel(adjust.resampling);
+  layer.adjust = adjust;
+  applyRasterPaint(manager, id, adjust);
+  if (adjust.resampling !== previous) manager.refreshLayerTiles(id);
 }
 
 /**

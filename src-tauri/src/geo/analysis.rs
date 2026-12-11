@@ -260,6 +260,7 @@ pub fn region_statistics(
             &band_indexes,
             (left as f64, top as f64, w as f64, h as f64),
             (read_w, read_h),
+            terrio::ops::Resampling::Nearest,
         )
     }
     .map_err(|e| format!("Failed to read bands: {}", e))?;

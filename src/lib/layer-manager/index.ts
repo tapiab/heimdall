@@ -548,7 +548,8 @@ export class LayerManager {
   }
 
   /**
-   * Change brightness, contrast, saturation or resampling (GPU, no re-render).
+   * Change brightness, contrast, saturation (GPU, no re-render) or the
+   * resampling kernel (reloads tiles).
    * @param id - Layer ID
    * @param patch - Values to change
    */

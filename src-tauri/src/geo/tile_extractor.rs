@@ -10,12 +10,67 @@ use terrio::ops::warp::RegionWarp;
 use terrio::ops::Resampling;
 use terrio::{DataType, Window, WindowOptions};
 
+/// Kernel used to resample tile samples, chosen per layer by the frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TileResampling {
+    Nearest,
+    Bilinear,
+    Cubic,
+    /// Lanczos windowed sinc, a = 3 (6×6 kernel): sharpest, with slight ringing.
+    #[default]
+    Lanczos,
+}
+
+impl From<TileResampling> for Resampling {
+    fn from(kernel: TileResampling) -> Self {
+        match kernel {
+            TileResampling::Nearest => Resampling::Nearest,
+            TileResampling::Bilinear => Resampling::Bilinear,
+            TileResampling::Cubic => Resampling::Cubic,
+            TileResampling::Lanczos => Resampling::Lanczos,
+        }
+    }
+}
+
+/// Largest shrink factor, after picking an overview, at which cubic and
+/// Lanczos are used. The warp widens a kernel by the shrink factor, so
+/// Lanczos3 reads (6k)² source pixels per output pixel: on a large raster
+/// without overviews, zoomed-out tiles took seconds (12 s vs 1 s bilinear at
+/// k ≈ 16). Beyond this, the detail they keep is below the tile resolution
+/// anyway, and bilinear's widened kernel is enough to avoid aliasing.
+const MAX_SHARP_KERNEL_SHRINK: f64 = 2.0;
+
+impl TileResampling {
+    /// The kernel to warp with when the source is shrunk by `shrink` (source
+    /// pixels per output pixel, after overview selection).
+    fn for_shrink(self, shrink: Option<f64>) -> Self {
+        match self {
+            Self::Cubic | Self::Lanczos if shrink.is_some_and(|k| k > MAX_SHARP_KERNEL_SHRINK) => {
+                Self::Bilinear
+            }
+            kernel => kernel,
+        }
+    }
+}
+
+/// Source pixels per output pixel left after reading overview `level`
+/// instead of full resolution.
+fn residual_shrink(raster: &Raster, factor: Option<f64>, level: Option<usize>) -> Option<f64> {
+    let factor = factor?;
+    let level_factor = level
+        .and_then(|l| raster.lazy.overviews().get(l).copied())
+        .map_or(1.0, |(w, _)| raster.width() as f64 / w as f64);
+    Some(factor / level_factor)
+}
+
 #[derive(Clone, Copy)]
 pub struct TileRequest {
     pub x: i32,
     pub y: i32,
     pub z: u8,
     pub tile_size: usize,
+    pub resampling: TileResampling,
 }
 
 /// Convert Web Mercator tile coordinates to EPSG:3857 bounds (meters)
@@ -149,6 +204,7 @@ pub struct WarpKey {
     /// RPC transformer the warp holds (it changes with the elevation settings).
     rpc: usize,
     max_error_bits: u64,
+    resampling: TileResampling,
 }
 
 /// Warped samples of one tile: one plane per band, and whether each tile pixel
@@ -173,7 +229,7 @@ fn warp_bands(
 /// A source pixel is invalid only when every band equals its nodata (unified
 /// nodata), so a single zero channel on dark imagery stays valid. A band
 /// without nodata takes 0 as padding, unless the raster has a mask, which then
-/// decides. Invalid pixels are left out of the bilinear kernel, so edges get
+/// decides. Invalid pixels are left out of the resampling kernel, so edges get
 /// no dark fringe.
 fn warp_bands_with_error(
     raster: &mut Raster,
@@ -182,8 +238,11 @@ fn warp_bands_with_error(
     max_error: f64,
 ) -> Result<Option<WarpedTile>, String> {
     let method = georef::georef_method(raster);
-    let level = tile_downsample_factor(raster, request)
-        .and_then(|factor| overview::pick_overview_level(raster, factor));
+    let factor = tile_downsample_factor(raster, request);
+    let level = factor.and_then(|factor| overview::pick_overview_level(raster, factor));
+    let resampling = request
+        .resampling
+        .for_shrink(residual_shrink(raster, factor, level));
     let rpc = match method {
         GeorefMethod::Rpc => Some(georef::rpc_transformer(raster)?),
         GeorefMethod::GeoTransform => None,
@@ -205,6 +264,7 @@ fn warp_bands_with_error(
         bands: bands.to_vec(),
         rpc: rpc.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize),
         max_error_bits: max_error.to_bits(),
+        resampling,
     };
     let tile_gt = tile_geo_transform(request);
     if !raster.warps.contains_key(&key) {
@@ -221,7 +281,7 @@ fn warp_bands_with_error(
                 &epsg(4326)?,
                 &web_mercator,
                 tile_gt,
-                Resampling::Bilinear,
+                resampling.into(),
                 max_error,
                 DataType::F64,
                 src_nodata,
@@ -241,7 +301,7 @@ fn warp_bands_with_error(
                     &raster_crs(raster),
                     &web_mercator,
                     tile_gt,
-                    Resampling::Bilinear,
+                    resampling.into(),
                     max_error,
                     DataType::F64,
                     src_nodata,
@@ -565,6 +625,12 @@ pub fn extract_raw_pixel_tile(
     let mut out = vec![f32::NAN; pixels * bands.len()];
 
     let band_indexes: Vec<usize> = bands.iter().map(|&b| b as usize).collect();
+    let factor = (win.src_width as f64 / win.dst_width.max(1) as f64)
+        .max(win.src_height as f64 / win.dst_height.max(1) as f64);
+    let level = overview::pick_overview_level(raster, factor);
+    let resampling = request
+        .resampling
+        .for_shrink(residual_shrink(raster, Some(factor), level));
     let data = raster
         .read_resampled_f64(
             &band_indexes,
@@ -575,6 +641,7 @@ pub fn extract_raw_pixel_tile(
                 win.src_height as f64,
             ),
             (win.dst_width, win.dst_height),
+            resampling.into(),
         )
         .map_err(|e| format!("Failed to read bands {:?}: {}", bands, e))?;
     let plane_len = win.dst_width * win.dst_height;
@@ -730,6 +797,7 @@ mod tests {
             y: 20,
             z: 5,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         let copy = req;
         assert_eq!(copy.x, 10);
@@ -776,6 +844,7 @@ mod tests {
             y: ((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / PI) / 2.0 * n).floor() as i32,
             z,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         }
     }
 
@@ -951,6 +1020,90 @@ mod tests {
     }
 
     #[test]
+    fn test_lanczos_tile_keeps_flat_data_and_transparent_padding() {
+        // Lanczos3 (the default) must also leave padding out of its 6x6 kernel.
+        let mut r = in_memory(half_padded_utm(&[100.0], None));
+        let request = TileRequest {
+            resampling: TileResampling::default(),
+            ..padding_edge_tile()
+        };
+        assert_eq!(request.resampling, TileResampling::Lanczos);
+        let samples = extract_raw_tile(&mut r, &request, &[1])
+            .unwrap()
+            .expect("tile overlaps the raster");
+        assert!(samples.iter().any(|v| v.is_nan()), "padding should be NaN");
+        assert!(samples.iter().any(|v| !v.is_nan()), "data should remain");
+        assert!(
+            samples
+                .iter()
+                .all(|&v| v.is_nan() || (v - 100.0).abs() < 1e-3),
+            "edge pixels blended with padding"
+        );
+    }
+
+    #[test]
+    fn test_resampling_kernels_differ_and_keep_separate_warps() {
+        // A column ramp: each kernel gives its own values and is cached under
+        // its own warp.
+        let mut r = in_memory(utm_dataset(column_index(1000, 1000), None));
+        let base = padding_edge_tile();
+        let tile = |r: &mut Raster, resampling| {
+            extract_raw_tile(r, &TileRequest { resampling, ..base }, &[1])
+                .unwrap()
+                .expect("tile overlaps the raster")
+        };
+        let nearest = tile(&mut r, TileResampling::Nearest);
+        let lanczos = tile(&mut r, TileResampling::Lanczos);
+        assert_eq!(r.warps.len(), 2);
+        assert!(nearest
+            .iter()
+            .filter(|v| !v.is_nan())
+            .all(|v| v.fract() == 0.0));
+        assert!(
+            lanczos.iter().any(|v| !v.is_nan() && v.fract() != 0.0),
+            "Lanczos interpolates between columns"
+        );
+    }
+
+    #[test]
+    fn test_sharp_kernels_fall_back_to_bilinear_when_shrinking() {
+        use TileResampling::*;
+        assert_eq!(Lanczos.for_shrink(None), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(0.5)), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(2.0)), Lanczos);
+        assert_eq!(Lanczos.for_shrink(Some(16.0)), Bilinear);
+        assert_eq!(Cubic.for_shrink(Some(3.0)), Bilinear);
+        assert_eq!(Nearest.for_shrink(Some(16.0)), Nearest);
+    }
+
+    #[test]
+    fn test_zoomed_out_lanczos_tile_uses_bilinear_warp() {
+        // 1000 px at 100 m seen at z8 (~600 m/px): shrink ~6 with no overview.
+        let mut r = in_memory(utm_dataset(column_index(1000, 1000), None));
+        let to_lonlat = Transformer::new(
+            &SpatialRef::from_epsg(32632).unwrap(),
+            &SpatialRef::from_epsg(4326).unwrap(),
+        )
+        .unwrap();
+        let (lon, lat) = to_lonlat.transform(578800.0, 4983600.0).unwrap();
+        let request = TileRequest {
+            resampling: TileResampling::Lanczos,
+            ..tile_at(lon, lat, 8)
+        };
+        extract_raw_tile(&mut r, &request, &[1]).unwrap();
+        let kernels: Vec<_> = r.warps.keys().map(|k| k.resampling).collect();
+        assert_eq!(kernels, vec![TileResampling::Bilinear]);
+    }
+
+    #[test]
+    fn test_tile_resampling_deserializes_lowercase() {
+        let k: TileResampling = serde_json::from_str("\"lanczos\"").unwrap();
+        assert_eq!(k, TileResampling::Lanczos);
+        let k: TileResampling = serde_json::from_str("\"cubic\"").unwrap();
+        assert_eq!(Resampling::from(k), Resampling::Cubic);
+    }
+
+    #[test]
     fn test_raw_rgb_tile_masks_all_zero_pixels_only() {
         // RGB ortho with nodata=0 on every band: the heuristic keeps single zero
         // channels (dark water), but pixels that are 0 on all bands are padding.
@@ -1007,6 +1160,7 @@ mod tests {
             y: 0,
             z: 0,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         let samples = extract_raw_pixel_tile(&mut r, &req, &[1, 2])
             .unwrap()
@@ -1033,10 +1187,43 @@ mod tests {
             y: 0,
             z: 4,
             tile_size: 256,
+            resampling: TileResampling::Bilinear,
         };
         assert!(extract_raw_pixel_tile(&mut r, &req, &[1])
             .unwrap()
             .is_none());
+    }
+
+    /// Pixel-space timings per kernel: `HEIMDALL_SMOKE_FILE=... cargo test --release
+    /// smoke_pixel_kernels -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn smoke_pixel_kernels() {
+        let path = std::env::var("HEIMDALL_SMOKE_FILE").expect("HEIMDALL_SMOKE_FILE");
+        let mut r = Raster::open(&path).unwrap();
+        let bands: Vec<i32> = (1..=r.band_count().min(3) as i32).collect();
+        for resampling in [
+            TileResampling::Nearest,
+            TileResampling::Bilinear,
+            TileResampling::Cubic,
+            TileResampling::Lanczos,
+        ] {
+            for z in [2u8, 4, 6, 8, 10] {
+                let req = TileRequest {
+                    resampling,
+                    ..tile_at(0.001, 0.001, z)
+                };
+                let t = std::time::Instant::now();
+                let tile = extract_raw_pixel_tile(&mut r, &req, &bands).unwrap();
+                println!(
+                    "pixel {:?} z{}: {:?} some={}",
+                    resampling,
+                    z,
+                    t.elapsed(),
+                    tile.is_some()
+                );
+            }
+        }
     }
 
     /// Smoke test on a real file: `HEIMDALL_SMOKE_FILE=/path/x.tif cargo test --release
@@ -1058,22 +1245,37 @@ mod tests {
         let b = get_dataset_geo_bounds(&r).unwrap();
         println!("bounds: {:?} method={:?}", b, georef::georef_method(&r));
         let (lon, lat) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        for z in [8u8, 11, 13, 15, 17] {
-            let req = tile_at(lon, lat, z);
-            let t = std::time::Instant::now();
-            let tile = extract_raw_tile(&mut r, &req, &[1, 2, 3]).unwrap();
-            let first = t.elapsed();
-            let t = std::time::Instant::now();
-            let _ = extract_raw_tile(&mut r, &tile_at(lon + 0.0001, lat, z), &[1, 2, 3]).unwrap();
-            let again = t.elapsed();
-            let nan = tile
-                .as_ref()
-                .map_or(0, |s| s.iter().filter(|v| v.is_nan()).count());
-            let len = tile.as_ref().map_or(0, Vec::len);
-            println!(
-                "z{}: first {:?}, cached {:?}, NaN {}/{}",
-                z, first, again, nan, len
-            );
+        let bands: Vec<i32> = (1..=r.band_count().min(3) as i32).collect();
+        for resampling in [
+            TileResampling::Nearest,
+            TileResampling::Bilinear,
+            TileResampling::Cubic,
+            TileResampling::Lanczos,
+        ] {
+            for z in [8u8, 11, 13, 15, 17] {
+                let req = TileRequest {
+                    resampling,
+                    ..tile_at(lon, lat, z)
+                };
+                let t = std::time::Instant::now();
+                let tile = extract_raw_tile(&mut r, &req, &bands).unwrap();
+                let first = t.elapsed();
+                let next = TileRequest {
+                    resampling,
+                    ..tile_at(lon + 0.0001, lat, z)
+                };
+                let t = std::time::Instant::now();
+                let _ = extract_raw_tile(&mut r, &next, &bands).unwrap();
+                let again = t.elapsed();
+                let nan = tile
+                    .as_ref()
+                    .map_or(0, |s| s.iter().filter(|v| v.is_nan()).count());
+                let len = tile.as_ref().map_or(0, Vec::len);
+                println!(
+                    "{:?} z{}: first {:?}, cached {:?}, NaN {}/{}",
+                    resampling, z, first, again, nan, len
+                );
+            }
         }
     }
 }
