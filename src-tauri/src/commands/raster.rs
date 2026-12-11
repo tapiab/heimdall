@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::geo::analysis::{self, RegionStatistics};
+use crate::geo::band_info::{self, BandInfo, SourceGroup};
 use crate::geo::dataset_cache::{DatasetCache, Raster};
 use crate::geo::georef::{self, GeorefMethod};
 use crate::geo::image_stats::{self, ImageStatistics, Percentiles};
@@ -39,7 +40,11 @@ pub struct RasterMetadata {
     #[serde(default)]
     pub suggest_overviews: bool, // large local raster without overviews: offer to build them
     #[serde(default)]
-    pub rgb_bands: Option<[usize; 3]>, // 1-indexed bands tagged Red/Green/Blue, if all three are
+    pub rgb_bands: Option<[usize; 3]>, // 1-indexed true colour bands: tagged Red/Green/Blue, else by wavelength
+    #[serde(default)]
+    pub band_info: Vec<BandInfo>, // label and wavelength of each band, in band order
+    #[serde(default)]
+    pub sources: Vec<SourceGroup>, // a VRT's bands grouped by source file, when there are 2+ files
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -298,6 +303,23 @@ pub(crate) fn raster_metadata_with_stats(
     let projection = raster.lazy.crs().to_wkt().unwrap_or_default();
     let nodata = raster.band_nodata(1);
 
+    let (band_info, mut sources) = band_info::describe_bands(raster);
+    if method == GeorefMethod::GeoTransform {
+        for source in &mut sources {
+            source.bounds = transform_bounds_to_4326(raster, source.native_bounds)?;
+        }
+    } else {
+        sources.clear();
+    }
+    // One sensor's bands, or a file whose bands carry wavelengths: true colour
+    // by wavelength. A stack of several sensors has no single true colour.
+    let rgb_bands = tagged_rgb_bands(raster).or_else(|| {
+        sources
+            .is_empty()
+            .then(|| band_info::pick_rgb(&band_info, &(1..=bands).collect::<Vec<_>>()))
+            .flatten()
+    });
+
     Ok(RasterMetadata {
         id,
         width,
@@ -313,7 +335,9 @@ pub(crate) fn raster_metadata_with_stats(
         georef_method: method,
         rpc_default_height: georef::rpc_default_height(raster),
         suggest_overviews: overview::should_suggest_overviews(raster, &path),
-        rgb_bands: tagged_rgb_bands(raster),
+        rgb_bands,
+        band_info,
+        sources,
         path,
     })
 }

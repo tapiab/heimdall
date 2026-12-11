@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Lanczos3, cubic and bilinear resampling per raster layer, with Lanczos3 as the default (Nearest keeps square pixels)
+- Multi-sensor VRT stacks: a VRT stacking several files (e.g. `gdalbuildvrt -separate`) opens grayscale instead of as a meaningless RGB, and is split into one layer per source file: its bands only, its footprint, true colour when its wavelengths allow it, a heat colormap for thermal bands. The stack stays (hidden) as the shared dataset, so band math and cross-layer RGB can mix sensors. "One Layer per Sensor" re-splits a stack; projects save sensor layers
+- Band labels from the file in every band selector ("3 · B2 @ 560nm (green)"), grouped by sensor for a stack. Wavelengths come from `CENTRAL_WAVELENGTH_UM` (IMAGERY domain), ENVI-style `wavelength`/`wavelength_unit` items or the description; a VRT's generic band descriptions are replaced by its source files'
+- True colour by wavelength (or STAC common name) when a file doesn't tag its bands Red/Green/Blue
+- Per-band display memory: switching bands restores each band's stretch, preset and colormap
 - SECURITY.md with vulnerability reporting policy
 - NOTICE file for third-party attributions (Apache 2.0 compliance)
 - GitHub issue templates (bug reports, feature requests)
@@ -27,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cross-layer RGB read band math and sensor layers from a dataset that doesn't exist, and always took band 1 and its statistics: each channel now takes the band its layer shows
 - Band statistics stay aligned with their bands when one band has no valid pixel (e.g. a VRT sensor band that is all nodata): later bands no longer take the previous band's min/max, which made band switches look like they did nothing
 
 ### Security

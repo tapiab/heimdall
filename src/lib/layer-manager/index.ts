@@ -65,6 +65,9 @@ import {
   setRpcElevation,
   buildOverviews,
   reloadRasterLayer,
+  createSensorLayer,
+  splitBySensor,
+  type AddRasterOptions,
 } from './raster-handler';
 import {
   addVectorLayer,
@@ -340,9 +343,10 @@ export class LayerManager {
       return;
     }
 
-    // Display pixel value(s)
+    // Display pixel value(s): a sensor layer's own bands
+    const subset = layer?.bandSubset;
     const values = result.values
-      .filter(v => !v.is_nodata)
+      .filter(v => !v.is_nodata && (!subset || subset.includes(v.band)))
       .map(v => {
         // Format value nicely
         if (Number.isInteger(v.value)) {
@@ -397,8 +401,7 @@ export class LayerManager {
       if (layer.path && layer.path.startsWith('/vsicurl/')) {
         const sourceId = `raster-source-${id}`;
         const source = this.mapManager.map.getSource(sourceId) as
-          | maplibregl.RasterTileSource
-          | undefined;
+          maplibregl.RasterTileSource | undefined;
 
         if (source) {
           // Add cache buster to force tile reload
@@ -473,8 +476,26 @@ export class LayerManager {
    * @param filePath - Path to the raster file (GeoTIFF, etc.)
    * @returns Layer metadata from the backend
    */
-  async addRasterLayer(filePath: string): Promise<RasterLayer> {
-    return addRasterLayer(this, filePath) as Promise<RasterLayer>;
+  async addRasterLayer(filePath: string, options?: AddRasterOptions): Promise<RasterLayer> {
+    return addRasterLayer(this, filePath, options) as Promise<RasterLayer>;
+  }
+
+  /**
+   * Add a layer showing one sensor of a multi-sensor stack (VRT of several files).
+   * @param stackId - The stack layer
+   * @param sensorIndex - Index in the stack's `sources`
+   * @returns The new layer ID, or null if the stack has no such sensor
+   */
+  createSensorLayer(stackId: string, sensorIndex: number): string | null {
+    return createSensorLayer(this, stackId, sensorIndex);
+  }
+
+  /**
+   * Hide a multi-sensor stack and add one layer per sensor.
+   * @returns IDs of the sensor layers
+   */
+  splitBySensor(stackId: string): string[] {
+    return splitBySensor(this, stackId);
   }
 
   /**
@@ -897,9 +918,9 @@ export class LayerManager {
         // Already removed
       }
 
-      // Close the dataset in the backend (compositions and band math layers have none)
+      // Close the dataset in the backend (compositions, band math and sensor layers have none)
       const rasterLayer = layer as RasterLayer;
-      if (!rasterLayer.isComposition && !rasterLayer.isBandMathLayer) {
+      if (!rasterLayer.isComposition && !rasterLayer.sourceLayerId) {
         try {
           await invoke('close_dataset', { id });
         } catch (error) {
