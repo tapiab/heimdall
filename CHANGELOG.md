@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Improved documentation for unsafe Send/Sync implementations
 - Replaced debug print statements with proper tracing macros
 
+### Fixed
+
+- Band statistics stay aligned with their bands when one band has no valid pixel (e.g. a VRT sensor band that is all nodata): later bands no longer take the previous band's min/max, which made band switches look like they did nothing
+
 ### Security
 
 - Enabled Content Security Policy (CSP) in Tauri configuration

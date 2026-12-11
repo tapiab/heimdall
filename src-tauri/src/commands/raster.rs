@@ -190,10 +190,27 @@ fn band_stats(raster: &mut Raster, band: usize) -> Result<BandStats, String> {
     })
 }
 
-/// Compute statistics for all bands
+/// Statistics for every band, one entry per band in band order: the frontend
+/// indexes them by position. A band whose min/max can't be computed (no valid
+/// pixel in the sample, read error) gets its data type range instead of being
+/// dropped, which shifted every later band's stats onto the wrong band.
 fn compute_band_stats(raster: &mut Raster) -> Vec<BandStats> {
     (1..=raster.band_count())
-        .filter_map(|band| band_stats(raster, band).ok())
+        .map(|band| {
+            band_stats(raster, band).unwrap_or_else(|e| {
+                tracing::warn!("Band {} statistics: {}", band, e);
+                let significant_bits = significant_bits(raster, band);
+                let max = significant_bits.map_or(1.0, |bits| 2f64.powi(bits as i32) - 1.0);
+                BandStats {
+                    band,
+                    min: 0.0,
+                    max,
+                    mean: max / 2.0,
+                    std_dev: max / 4.0,
+                    significant_bits,
+                }
+            })
+        })
         .collect()
 }
 
@@ -873,6 +890,29 @@ mod tests {
             })
             .collect();
         write_and_open(name, &ds, None)
+    }
+
+    #[test]
+    fn test_band_stats_keep_band_order_when_a_band_has_no_valid_pixel() {
+        use crate::geo::georef::fixtures::{f64_dataset, write_and_open};
+        // Band 2 is all nodata: its stats must not be dropped, else band 3's
+        // stats land in slot 2 and the frontend stretches band 3 with band 4's.
+        let planes = [
+            vec![10.0; 16],
+            vec![-9999.0; 16],
+            vec![30.0; 16],
+            vec![40.0; 16],
+        ]
+        .concat();
+        let ds = f64_dataset(4, 4, planes, Some(-9999.0));
+        let mut r = write_and_open("stats-order", &ds, None);
+        let stats = compute_band_stats(&mut r);
+        let bands: Vec<usize> = stats.iter().map(|s| s.band).collect();
+        assert_eq!(bands, vec![1, 2, 3, 4]);
+        assert_eq!((stats[0].min, stats[0].max), (10.0, 10.0));
+        assert_eq!((stats[1].min, stats[1].max), (0.0, 1.0));
+        assert_eq!((stats[2].min, stats[2].max), (30.0, 30.0));
+        assert_eq!((stats[3].min, stats[3].max), (40.0, 40.0));
     }
 
     #[test]
