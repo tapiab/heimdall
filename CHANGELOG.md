@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Band labels from the file in every band selector ("3 · B2 @ 560nm (green)"), grouped by sensor for a stack. Wavelengths come from `CENTRAL_WAVELENGTH_UM` (IMAGERY domain), ENVI-style `wavelength`/`wavelength_unit` items or the description; a VRT's generic band descriptions are replaced by its source files'
 - True colour by wavelength (or STAC common name) when a file doesn't tag its bands Red/Green/Blue
 - Per-band display memory: switching bands restores each band's stretch, preset and colormap
+- Spectrum by wavelength in region statistics: bands placed at their wavelength (log axis when the range spans VNIR to thermal), one coloured line per sensor of a stack, "Scale per sensor" to compare shapes across sensors of different units; wavelength and sensor columns in the table and CSV
 - SECURITY.md with vulnerability reporting policy
 - NOTICE file for third-party attributions (Apache 2.0 compliance)
 - GitHub issue templates (bug reports, feature requests)
