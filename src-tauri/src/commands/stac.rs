@@ -1822,6 +1822,8 @@ mod tests {
             rpc_default_height: None,
             suggest_overviews: false,
             rgb_bands: None,
+            band_info: vec![],
+            sources: vec![],
         };
 
         assert_eq!(metadata.id, "test-id");

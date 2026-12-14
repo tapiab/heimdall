@@ -45,6 +45,9 @@ function rasterLayer(id: string, path: string): RasterLayer {
   } as RasterLayer;
 }
 
+/** Options each raster file was opened with */
+let splitOptions: Array<{ splitSources?: boolean } | undefined> = [];
+
 /** In-memory layer manager; `missing` paths fail to open */
 function createLayerManager(missing: string[] = []) {
   let next = 0;
@@ -59,10 +62,18 @@ function createLayerManager(missing: string[] = []) {
   const lm: ProjectLayerManager = {
     layers,
     layerOrder,
-    addRasterLayer: async path => {
+    addRasterLayer: async (path, options) => {
       if (missing.includes(path)) throw new Error('not found');
+      splitOptions.push(options);
       return add(rasterLayer(`r${next++}`, path)) as RasterLayer;
     },
+    createSensorLayer: (stackId, sensorIndex) =>
+      add({
+        ...rasterLayer(`s${next++}`, raster(stackId).path),
+        isSensorLayer: true,
+        sensorIndex,
+        sourceLayerId: stackId,
+      }).id,
     addVectorLayer: async path => {
       if (missing.includes(path)) throw new Error('not found');
       return add({
@@ -246,6 +257,28 @@ describe('project save and load', () => {
     expect(mapManager.map.jumpTo).toHaveBeenCalledWith(
       expect.objectContaining({ center: [2, 48], zoom: 10 })
     );
+  });
+
+  it('restores sensor layers of a stack without splitting it again', async () => {
+    const before = createLayerManager();
+    const stack = await before.addRasterLayer('/data/stack.vrt');
+    before.toggleLayerVisibility(stack.id);
+    const thermal = before.createSensorLayer(stack.id, 2)!;
+    (before.layers.get(thermal) as RasterLayer).colormap = 'inferno';
+    const data = saveToJson(new ProjectManager(createMapManager(), before));
+
+    splitOptions = [];
+    const after = createLayerManager();
+    const failed = await new ProjectManager(createMapManager(), after).deserializeProject(data);
+
+    expect(failed).toEqual([]);
+    expect(splitOptions).toEqual([{ splitSources: false }]);
+    const [restoredStack, sensor] = after.layerOrder.map(id => after.layers.get(id) as RasterLayer);
+    expect(restoredStack.visible).toBe(false);
+    expect(sensor.isSensorLayer).toBe(true);
+    expect(sensor.sensorIndex).toBe(2);
+    expect(sensor.sourceLayerId).toBe(restoredStack.id);
+    expect(sensor.colormap).toBe('inferno');
   });
 
   it('reports missing files and the layers built on them', async () => {

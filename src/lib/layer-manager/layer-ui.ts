@@ -29,6 +29,7 @@ import {
 import { STRETCH_PRESET_LABELS, bitRange, DEFAULT_STRETCH_PRESET } from './stretch-presets';
 import { BAND_MATH_TEMPLATES, type BandMathTemplate } from './band-math';
 import { DEFAULT_ADJUST } from './raster-handler';
+import { bandLabel, bandOptionsHtml, layerBands, sensorTitle } from './bands';
 import { showToast } from '../notifications';
 
 /** Resampling kernels offered per raster layer, with their labels */
@@ -85,6 +86,7 @@ interface LayerManagerWithUI extends LayerManagerInterface {
   createRgbCompositionLayer: (sourceLayerId: string) => Promise<string | null>;
   createCrossLayerRgbCompositionLayer: (sourceLayerId: string) => Promise<string | null>;
   reorderLayers: (fromIndex: number, toIndex: number) => void;
+  splitBySensor: (id: string) => string[];
 }
 
 /** Extended raster layer with UI state */
@@ -173,6 +175,11 @@ export function updateLayerPanel(manager: LayerManagerWithUI): void {
       const rasterLayer = layer as RasterLayer;
       name.title = `${displayName}\n\nRGB Composition\nR: Band ${rasterLayer.rgbBands.r}, G: Band ${rasterLayer.rgbBands.g}, B: Band ${rasterLayer.rgbBands.b}\n${rasterLayer.width}x${rasterLayer.height}\nDouble-click to rename`;
       name.style.fontStyle = 'italic';
+    } else if ((layer as RasterLayer).isSensorLayer) {
+      const rasterLayer = layer as RasterLayer;
+      const source = rasterLayer.sources?.[rasterLayer.sensorIndex ?? -1];
+      const bands = layerBands(rasterLayer);
+      name.title = `${displayName}\n\n${source ? sensorTitle(source) : 'Sensor'}, ${bands.length} band(s): ${bands[0]}–${bands[bands.length - 1]} of the stack\n${source?.path ?? layer.path}\nDouble-click to rename`;
     } else if ((layer as RasterLayer).isBandMathLayer) {
       const rasterLayer = layer as RasterLayer;
       name.title = `${displayName}\n\nBand math: ${rasterLayer.bandMath?.expression ?? ''}\n${layer.path}\nDouble-click to rename`;
@@ -282,22 +289,23 @@ export function updateLayerPanel(manager: LayerManagerWithUI): void {
     // Add band selector for multi-band rasters
     if (layer.type === 'raster') {
       const rasterLayer = layer as RasterLayer;
-      if (rasterLayer.bands > 1 && !rasterLayer.isComposition && !rasterLayer.bandMath) {
+      const panelBands = layerBands(rasterLayer);
+      if (panelBands.length > 1 && !rasterLayer.isComposition && !rasterLayer.bandMath) {
         const bandRow = document.createElement('div');
         bandRow.className = 'layer-band-selector';
 
-        const bandLabel = document.createElement('span');
-        bandLabel.className = 'band-label';
-        bandLabel.textContent = 'Band';
+        const bandTitle = document.createElement('span');
+        bandTitle.className = 'band-label';
+        bandTitle.textContent = 'Band';
 
         const bandSelect = document.createElement('select');
         bandSelect.className = 'band-select';
 
         // Add grayscale band options
-        for (let i = 1; i <= rasterLayer.bands; i++) {
+        for (const i of panelBands) {
           const option = document.createElement('option');
           option.value = `band-${i}`;
-          option.textContent = `Band ${i}`;
+          option.textContent = bandLabel(rasterLayer, i);
           if (rasterLayer.displayMode === 'grayscale' && rasterLayer.band === i) {
             option.selected = true;
           }
@@ -305,7 +313,7 @@ export function updateLayerPanel(manager: LayerManagerWithUI): void {
         }
 
         // Add RGB option if 3+ bands
-        if (rasterLayer.bands >= 3) {
+        if (panelBands.length >= 3) {
           const rgbOption = document.createElement('option');
           rgbOption.value = 'rgb';
           rgbOption.textContent = 'RGB';
@@ -328,7 +336,7 @@ export function updateLayerPanel(manager: LayerManagerWithUI): void {
           }
         });
 
-        bandRow.appendChild(bandLabel);
+        bandRow.appendChild(bandTitle);
         bandRow.appendChild(bandSelect);
         item.appendChild(bandRow);
       }
@@ -774,21 +782,17 @@ function renderRasterControls(
   controlsPanel: HTMLElement,
   layer: RasterLayerWithUI
 ): void {
-  const bandOptions = Array.from(
-    { length: layer.bands },
-    (_, i) =>
-      `<option value="${i + 1}" ${layer.band === i + 1 ? 'selected' : ''}>Band ${i + 1}</option>`
-  ).join('');
+  const bandOptions = bandOptionsHtml(layer, layer.band);
 
-  // Check if we have multiple single-band layers for cross-layer RGB
-  const singleBandLayers = Array.from(manager.layers.values()).filter(
-    l => l.type === 'raster' && (l as RasterLayer).bands === 1
+  // Cross-layer RGB takes one band from each of three layers
+  const channelLayers = Array.from(manager.layers.values()).filter(
+    l => l.type === 'raster' && !(l as RasterLayer).isComposition
   );
-  const canCrossLayerRgb = singleBandLayers.length >= 3;
+  const canCrossLayerRgb = channelLayers.length >= 3;
 
   const modeOptions = `
     <option value="grayscale" ${layer.displayMode === 'grayscale' ? 'selected' : ''}>Grayscale</option>
-    ${layer.bands >= 3 && !layer.isBandMathLayer ? `<option value="rgb" ${layer.displayMode === 'rgb' ? 'selected' : ''}>RGB Composite</option>` : ''}
+    ${layerBands(layer).length >= 3 && !layer.isBandMathLayer ? `<option value="rgb" ${layer.displayMode === 'rgb' ? 'selected' : ''}>RGB Composite</option>` : ''}
     ${canCrossLayerRgb && !layer.isBandMathLayer ? `<option value="crossLayerRgb" ${layer.displayMode === 'crossLayerRgb' ? 'selected' : ''}>Cross-Layer RGB</option>` : ''}
   `;
 
@@ -800,6 +804,7 @@ function renderRasterControls(
   `;
 
   // Above the (long) stretch controls so these are visible without scrolling.
+  controlsHtml += renderSensorControls(manager, layer);
   if (layer.suggest_overviews) {
     controlsHtml += `
     <div class="control-section">
@@ -830,9 +835,53 @@ function renderRasterControls(
   document.getElementById('build-overviews')?.addEventListener('click', () => {
     void manager.buildOverviews(layer.id);
   });
+  document.getElementById('split-sensors')?.addEventListener('click', () => {
+    manager.splitBySensor(layer.id);
+  });
   if (layer.georef_method === 'rpc') {
     attachRpcElevationListeners(manager, layer);
   }
+}
+
+/**
+ * A multi-sensor stack lists its sensors and can add one layer per sensor; a
+ * sensor layer says which sensor it shows.
+ */
+function renderSensorControls(manager: LayerManagerWithUI, layer: RasterLayer): string {
+  if (layer.isSensorLayer) {
+    const source = layer.sources?.[layer.sensorIndex ?? -1];
+    if (!source) return '';
+    const stack = layer.sourceLayerId ? manager.layers.get(layer.sourceLayerId) : undefined;
+    const stackName = stack?.displayName || layer.path.split(/[/\\]/).pop() || '';
+    return `
+    <div class="control-section">
+      <label>Sensor</label>
+      <div class="value-display" title="${escapeHtml(source.path)}">${escapeHtml(sensorTitle(source))} · ${source.bands.length} band(s) of ${escapeHtml(stackName)}</div>
+    </div>
+  `;
+  }
+  const sources = layer.sources ?? [];
+  if (sources.length < 2 || layer.sourceLayerId || layer.isComposition) return '';
+  const shown = new Set(
+    [...manager.layers.values()]
+      .filter(
+        l => (l as RasterLayer).isSensorLayer && (l as RasterLayer).sourceLayerId === layer.id
+      )
+      .map(l => (l as RasterLayer).sensorIndex)
+  );
+  const list = sources
+    .map(
+      (s, i) =>
+        `<li>${escapeHtml(sensorTitle(s))} · bands ${s.bands[0]}${s.bands.length > 1 ? `–${s.bands[s.bands.length - 1]}` : ''}${shown.has(i) ? ' ✓' : ''}</li>`
+    )
+    .join('');
+  return `
+    <div class="control-section">
+      <label>Sensors (${sources.length})</label>
+      <ul class="sensor-list">${list}</ul>
+      <button id="split-sensors" class="control-btn" title="Add one layer per sensor, each over its own footprint">One Layer per Sensor</button>
+    </div>
+  `;
 }
 
 function escapeHtml(text: string): string {
@@ -956,11 +1005,10 @@ function renderBandMathControls(layer: RasterLayer): string {
   const template = math?.template ?? 'off';
   const a = math?.a ?? Math.min(layer.bands, 2);
   const b = math?.b ?? 1;
+  // Any band of the dataset: band math can mix a stack's sensors
+  const allBands = Array.from({ length: layer.bands }, (_, i) => i + 1);
   const bandSelect = (id: string, value: number) =>
-    `<select id="${id}">${Array.from(
-      { length: layer.bands },
-      (_, i) => `<option value="${i + 1}" ${value === i + 1 ? 'selected' : ''}>B${i + 1}</option>`
-    ).join('')}</select>`;
+    `<select id="${id}">${bandOptionsHtml(layer, value, allBands)}</select>`;
   const templates = (Object.keys(BAND_MATH_TEMPLATES) as BandMathTemplate[])
     .map(
       t =>
@@ -1147,8 +1195,12 @@ function renderCrossLayerRgbControls(manager: LayerManagerWithUI, layer: RasterL
   const layerOptions = (selectedId: string | undefined): string => {
     let opts = '<option value="">-- Select Layer --</option>';
     for (const [id, l] of manager.layers) {
-      const name = l.path.split('/').pop()?.split('\\').pop() || 'Unknown';
-      opts += `<option value="${id}" ${selectedId === id ? 'selected' : ''}>${name}</option>`;
+      if (l.type !== 'raster' || (l as RasterLayer).isComposition) continue;
+      const raster = l as RasterLayer;
+      const name = l.displayName || l.path.split('/').pop()?.split('\\').pop() || 'Unknown';
+      // Each channel takes the band its layer shows
+      const band = layerBands(raster).length > 1 ? ` · ${bandLabel(raster, raster.band)}` : '';
+      opts += `<option value="${id}" ${selectedId === id ? 'selected' : ''}>${escapeHtml(name + band)}</option>`;
     }
     return opts;
   };
@@ -1196,12 +1248,7 @@ function renderCrossLayerRgbControls(manager: LayerManagerWithUI, layer: RasterL
  * Render RGB band and stretch controls
  */
 function renderRgbControls(layer: RasterLayerWithUI): string {
-  const rgbBandOptions = (selected: number): string =>
-    Array.from(
-      { length: layer.bands },
-      (_, i) =>
-        `<option value="${i + 1}" ${selected === i + 1 ? 'selected' : ''}>Band ${i + 1}</option>`
-    ).join('');
+  const rgbBandOptions = (selected: number): string => bandOptionsHtml(layer, selected);
 
   const rStats = layer.band_stats[layer.rgbBands.r - 1] || { min: 0, max: 255 };
   const gStats = layer.band_stats[layer.rgbBands.g - 1] || { min: 0, max: 255 };
@@ -1549,13 +1596,16 @@ function attachCrossLayerRgbListeners(manager: LayerManagerWithUI, layer: Raster
       const bLayerId = bSelect?.value;
 
       if (rLayerId && gLayerId && bLayerId) {
+        // Each channel takes the band its layer shows (a sensor layer's current band)
+        const bandOf = (id: string) =>
+          (manager.layers.get(id) as RasterLayer | undefined)?.band ?? 1;
         layer.crossLayerRgb = {
           rLayerId,
-          rBand: 1,
+          rBand: bandOf(rLayerId),
           gLayerId,
-          gBand: 1,
+          gBand: bandOf(gLayerId),
           bLayerId,
-          bBand: 1,
+          bBand: bandOf(bLayerId),
         };
         if (manager.selectedLayerId) {
           manager.refreshLayerTiles(manager.selectedLayerId);

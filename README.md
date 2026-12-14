@@ -47,6 +47,9 @@
 - RGB composites from one file or across several layers, grey-world white balance
 - Brightness, contrast and saturation, applied on the GPU
 - Per-layer resampling: Lanczos3 (default), cubic, bilinear or nearest
+- Bands labelled from the file: description, wavelength and common name; true colour picked by wavelength when the bands aren't tagged Red/Green/Blue
+- Multi-sensor VRT stacks (one file per sensor) open as one layer per sensor, each over its own footprint with its own default display; band math still reads every sensor's bands
+- Each band keeps its own stretch and colormap when switching bands
 - Split view to compare two layers side by side
 - 3D terrain with adjustable exaggeration
 - Non-georeferenced images shown in pixel coordinates with a grid overlay

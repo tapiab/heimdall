@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod band_info;
 pub mod dataset_cache;
 pub mod georef;
 pub mod image_stats;

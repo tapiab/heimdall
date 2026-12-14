@@ -670,6 +670,170 @@ describe('LayerManager', () => {
     });
   });
 
+  describe('multi-sensor stacks', () => {
+    const stats = { min: 1, max: 1000, mean: 500, std_dev: 250 };
+    const stackMetadata = () => ({
+      id: 'stack',
+      path: '/data/alxa_stack.vrt',
+      width: 1000,
+      height: 1000,
+      bands: 5,
+      bounds: [99, 40, 101, 42],
+      band_stats: Array.from({ length: 5 }, () => ({ ...stats })),
+      is_georeferenced: true,
+      georef_method: 'geotransform',
+      rgb_bands: null,
+      band_info: [
+        { band: 1, description: 'B0 @ 625nm', wavelength_nm: 625, common_name: 'red', source: 0 },
+        { band: 2, description: 'B1 @ 490nm', wavelength_nm: 490, common_name: 'blue', source: 0 },
+        { band: 3, description: 'B2 @ 560nm', wavelength_nm: 560, common_name: 'green', source: 0 },
+        { band: 4, description: 'B0 @ 11000nm', wavelength_nm: 11000, source: 1 },
+        { band: 5, description: 'B3 @ 1607nm', wavelength_nm: 1607, source: 2 },
+      ],
+      sources: [
+        {
+          name: 'vnir',
+          path: '/data/vnir.tif',
+          bands: [1, 2, 3],
+          native_bounds: [0, 0, 1, 1],
+          bounds: [100, 41, 100.5, 41.5],
+          pixel_size: 1,
+          rgb_bands: [1, 3, 2],
+        },
+        {
+          name: 'lotis',
+          path: '/data/lotis.tif',
+          bands: [4],
+          native_bounds: [0, 0, 1, 1],
+          bounds: [99, 40, 101, 42],
+          pixel_size: 85,
+          rgb_bands: null,
+        },
+        {
+          name: 'swir',
+          path: '/data/swir.tif',
+          bands: [5],
+          native_bounds: [0, 0, 1, 1],
+          bounds: [100, 40.5, 100.8, 41.8],
+          pixel_size: 9,
+          rgb_bands: null,
+        },
+      ],
+    });
+
+    beforeEach(() => {
+      Object.assign(layerManager.mapManager, {
+        addSource: vi.fn(),
+        addLayer: vi.fn(),
+        setBasemap: vi.fn(),
+        isPixelCoordMode: vi.fn(() => false),
+      });
+      invoke.mockImplementation(async (command: string) => {
+        if (command === 'open_raster') return stackMetadata();
+        throw new Error(`unexpected ${command}`);
+      });
+    });
+
+    const sensorLayers = () => [...layerManager.layers.values()].filter(l => l.isSensorLayer);
+
+    it('hides the stack and adds one layer per sensor, finest on top', async () => {
+      await layerManager.addRasterLayer('/data/alxa_stack.vrt');
+      const stack = layerManager.layers.get('stack');
+      expect(stack.displayMode).toBe('grayscale');
+      expect(stack.visible).toBe(false);
+      expect(layerManager.mapManager.setLayerVisibility).toHaveBeenCalledWith(
+        'raster-layer-stack',
+        false
+      );
+
+      const sensors = sensorLayers();
+      expect(sensors.map(l => l.displayName)).toEqual(['lotis', 'swir', 'vnir']);
+      expect(layerManager.layerOrder.at(-1)).toBe(sensors[2].id);
+      for (const layer of sensors) expect(layer.sourceLayerId).toBe('stack');
+
+      const [thermal, swir, vnir] = sensors;
+      expect(vnir.displayMode).toBe('rgb');
+      expect(vnir.rgbBands).toEqual({ r: 1, g: 3, b: 2 });
+      expect(vnir.bandSubset).toEqual([1, 2, 3]);
+      expect(vnir.bounds).toEqual([100, 41, 100.5, 41.5]);
+      expect(thermal.displayMode).toBe('grayscale');
+      expect(thermal.band).toBe(4);
+      expect(thermal.colormap).toBe('inferno');
+      expect(swir.band).toBe(5);
+      expect(swir.colormap).toBe('gray');
+    });
+
+    it('keeps the stack as one layer when restoring a project', async () => {
+      await layerManager.addRasterLayer('/data/alxa_stack.vrt', { splitSources: false });
+      expect(sensorLayers()).toHaveLength(0);
+      expect(layerManager.layers.get('stack').visible).toBe(true);
+    });
+
+    it('closes the dataset once, with the stack', async () => {
+      await layerManager.addRasterLayer('/data/alxa_stack.vrt');
+      invoke.mockReset();
+      invoke.mockResolvedValue(undefined);
+      const [sensor] = sensorLayers();
+      await layerManager.removeLayer(sensor.id);
+      expect(invoke).not.toHaveBeenCalledWith('close_dataset', expect.anything());
+
+      await layerManager.removeLayer('stack');
+      expect(layerManager.layers.size).toBe(0);
+      expect(invoke.mock.calls).toEqual([['close_dataset', { id: 'stack' }]]);
+    });
+
+    it("lists only the sensor's bands, labelled, in its controls", async () => {
+      await layerManager.addRasterLayer('/data/alxa_stack.vrt');
+      const vnir = sensorLayers().find(l => l.displayName === 'vnir');
+      layerManager.selectedLayerId = vnir.id;
+      layerManager.setLayerDisplayMode(vnir.id, 'grayscale');
+      const options = [...document.querySelectorAll('#band-select option')].map(o => o.textContent);
+      expect(options).toEqual([
+        '1 · B0 @ 625nm (red)',
+        '2 · B1 @ 490nm (blue)',
+        '3 · B2 @ 560nm (green)',
+      ]);
+    });
+  });
+
+  describe('per-band display', () => {
+    beforeEach(() => {
+      layerManager.refreshLayerTiles = vi.fn();
+      layerManager.layers.set('img', {
+        id: 'img',
+        type: 'raster',
+        bands: 3,
+        band: 1,
+        displayMode: 'grayscale',
+        band_stats: [
+          { min: 0, max: 100 },
+          { min: 0, max: 200 },
+          { min: 0, max: 300 },
+        ],
+        stretch: { min: 10, max: 20, gamma: 1 },
+        stretchPreset: 'custom',
+        colormap: 'inferno',
+        rgbBands: { r: 1, g: 2, b: 3 },
+        rgbStretch: {},
+      });
+    });
+
+    it('gives a band back the stretch and colormap it had', () => {
+      layerManager.setLayerBand('img', 2);
+      const layer = layerManager.layers.get('img');
+      expect(layer.stretch).toEqual({ min: 0, max: 200, gamma: 1 });
+      layer.colormap = 'gray';
+
+      layerManager.setLayerBand('img', 1);
+      expect(layer.stretch).toEqual({ min: 10, max: 20, gamma: 1 });
+      expect(layer.stretchPreset).toBe('custom');
+      expect(layer.colormap).toBe('inferno');
+
+      layerManager.setLayerBand('img', 2);
+      expect(layer.colormap).toBe('gray');
+    });
+  });
+
   describe('overviews', () => {
     beforeEach(() => {
       layerManager.layers.set('big', {
