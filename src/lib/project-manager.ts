@@ -115,7 +115,11 @@ interface ViewData {
 
 /** How a raster layer was made: opened from a file, or derived from another layer */
 export type RasterLayerKind =
-  'file' | 'rgbComposition' | 'crossLayerComposition' | 'bandMath' | 'sensor';
+  | 'file'
+  | 'rgbComposition'
+  | 'crossLayerComposition'
+  | 'bandMath'
+  | 'sensor';
 
 /** Raster display settings, all optional so older or partial files load */
 export interface RasterDisplayData {
