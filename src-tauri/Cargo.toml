@@ -21,9 +21,10 @@ base64 = "0.22"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
 dirs = "6"
-# Pure-Rust raster/vector I/O replacing GDAL. Pinned to the upstream commit that
-# completes the features Heimdall needs (see opengeos/terrio#1198-#1398).
-terrio = { git = "https://github.com/opengeos/terrio", rev = "a2d0f4e153944f0cb2bfba4c408b9f3a279f1ec2", default-features = false, features = ["geotiff", "remote", "ring-fallback", "jp2", "netcdf-hdf5", "lzma", "lerc", "jxl", "flatgeobuf", "sqlite"] }
+# Pure-Rust raster/vector I/O replacing GDAL. Default features are off, so every
+# format has to be listed: a missing one still compiles and only fails when a file
+# is opened.
+terrio = { version = "0.15.0", default-features = false, features = ["geotiff", "remote", "ring-fallback", "jp2", "netcdf-hdf5", "lzma", "lerc", "jxl", "flatgeobuf", "sqlite", "webp", "crs-fallback"] }
 
 [profile.release]
 # Use "debuginfo" instead of true to keep symbols needed by Tauri bundler

@@ -282,3 +282,25 @@ impl DatasetCache {
         self.inner.lock().unwrap().len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::georef::fixtures::temp_path;
+
+    /// A 2x1 lossless RGB WebP. terrio reads WebP only with its `webp` feature.
+    const WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x10, 0xf3, 0xbf, 0xff,
+        0xf3, 0x1f, 0x0e, 0x32, 0xa2, 0xff, 0x01, 0x00,
+    ];
+
+    #[test]
+    fn opens_webp() {
+        let path = temp_path("tiny").replace(".tif", ".webp");
+        std::fs::write(&path, WEBP).unwrap();
+        let raster = Raster::open(&path).expect("open WebP");
+        assert_eq!((raster.width(), raster.height()), (2, 1));
+        std::fs::remove_file(&path).ok();
+    }
+}
