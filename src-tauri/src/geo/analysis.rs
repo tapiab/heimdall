@@ -217,7 +217,7 @@ pub fn summarize(band: usize, samples: &[f64], nodata: Option<f64>) -> RegionBan
         sigma: Some(sigma),
         p2: Some(select_quantile(&mut kept, 0.02)),
         p98: Some(select_quantile(&mut kept, 0.98)),
-        snr: (sigma > 0.0).then(|| mean / sigma),
+        snr: (sigma > 0.0).then_some(mean / sigma),
     }
 }
 
