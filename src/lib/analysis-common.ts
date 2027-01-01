@@ -9,6 +9,7 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import type { Map as MapLibreMap } from 'maplibre-gl';
 import { showToast, showError } from './notifications';
+import type { BandInfo, SourceGroup } from './layer-manager/types';
 
 /** Pixel extent of the synthetic coordinate system of non-georeferenced images */
 export interface PixelExtentLike {
@@ -38,6 +39,10 @@ export interface AnalysisRasterLayer {
   rgbBands?: { r: number; g: number; b: number };
   sourceLayerId?: string;
   isCrossLayerComposition?: boolean;
+  /** Label and wavelength of each band of the dataset */
+  band_info?: BandInfo[];
+  /** A stack's sensors */
+  sources?: SourceGroup[];
 }
 
 /** The parts of LayerManager the analysis tools use */
@@ -211,6 +216,8 @@ export function fileStem(name: string): string {
 export interface ChartSeries {
   color: string;
   values: Array<number | null>;
+  /** Join valid samples across missing ones (a sensor's bands among others') */
+  connectGaps?: boolean;
 }
 
 export interface ChartLayout {
@@ -235,6 +242,13 @@ export interface ChartOptions {
   cursor?: number | null;
   /** Mark each sample with a dot (few samples) */
   dots?: boolean;
+  /**
+   * Place samples evenly ('index', default) or at their `x` value on a linear
+   * or log axis (`x` ascending, positive for log)
+   */
+  xScale?: 'index' | 'linear' | 'log';
+  /** X values to label and grid on a value axis, besides the range ends */
+  xTicks?: number[];
 }
 
 /** Finite min and max over every series, padded 5 %; null when empty */
@@ -272,7 +286,15 @@ export function drawLineChart(
   const pad = { left: 56, right: 12, top: 10, bottom: 22 };
   const plotW = Math.max(1, cssWidth - pad.left - pad.right);
   const plotH = Math.max(1, cssHeight - pad.top - pad.bottom);
-  const xOf = (i: number) => pad.left + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2);
+  // Position of an x value on a value axis, 0..1
+  const xs = options.x;
+  const byValue = options.xScale && options.xScale !== 'index' && xs && xs.length >= n && n > 1;
+  const log = byValue && options.xScale === 'log' && xs[0] > 0;
+  const tx = (v: number) => (log ? Math.log(v) : v);
+  const [x0, x1] = byValue ? [tx(xs[0]), tx(xs[n - 1])] : [0, 1];
+  const fraction = (v: number) => (x1 > x0 ? (tx(v) - x0) / (x1 - x0) : 0.5);
+  const xOf = (i: number) =>
+    pad.left + (byValue ? fraction(xs[i]) * plotW : n > 1 ? (i / (n - 1)) * plotW : plotW / 2);
   const layout: ChartLayout = {
     left: pad.left,
     top: pad.top,
@@ -281,6 +303,14 @@ export function drawLineChart(
     xOf,
     indexAt: cssX => {
       if (n === 0 || cssX < pad.left - 4 || cssX > pad.left + plotW + 4) return null;
+      if (byValue) {
+        // Nearest sample on screen
+        let best = 0;
+        for (let i = 1; i < n; i++) {
+          if (Math.abs(xOf(i) - cssX) < Math.abs(xOf(best) - cssX)) best = i;
+        }
+        return best;
+      }
       const i = n > 1 ? Math.round(((cssX - pad.left) / plotW) * (n - 1)) : 0;
       return Math.min(n - 1, Math.max(0, i));
     },
@@ -330,6 +360,22 @@ export function drawLineChart(
     ctx.textAlign = 'right';
     ctx.fillText(formatX(x ? x[n - 1] : n - 1), pad.left + plotW, cssHeight - 6);
   }
+  // Value axis ticks, clear of the end labels
+  if (byValue && options.xTicks) {
+    const formatX = options.formatX ?? (v => formatNumber(v));
+    ctx.textAlign = 'center';
+    for (const v of options.xTicks) {
+      const f = fraction(v);
+      if (!(f > 0.08 && f < 0.92)) continue;
+      const x = Math.round(pad.left + f * plotW) + 0.5;
+      ctx.strokeStyle = grid;
+      ctx.beginPath();
+      ctx.moveTo(x, pad.top);
+      ctx.lineTo(x, pad.top + plotH);
+      ctx.stroke();
+      ctx.fillText(formatX(v), x, cssHeight - 6);
+    }
+  }
 
   // Series
   ctx.lineWidth = 1.5;
@@ -340,7 +386,7 @@ export function drawLineChart(
     let drawing = false;
     s.values.forEach((v, i) => {
       if (v == null || !Number.isFinite(v)) {
-        drawing = false;
+        if (!s.connectGaps) drawing = false;
         return;
       }
       if (drawing) ctx.lineTo(xOf(i), yOf(v));
